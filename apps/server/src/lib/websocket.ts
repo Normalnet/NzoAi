@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Server } from "http";
 import { v4 as uuidv4 } from "uuid";
@@ -7,8 +8,60 @@ import { chat, message } from "../db/schema.js";
 
 interface ClientMeta {
   chatId?: string;
+  organizationId?: string;
   role?: "user" | "agent";
   isAlive: boolean;
+}
+
+interface RealtimeRoomTokenPayload {
+  chatId: string;
+  chatbotId: string;
+  organizationId: string;
+  role: "user" | "agent";
+  userId?: string;
+  exp: number;
+}
+
+const DEV_FALLBACK_SECRET = "a_very_secret_key_minimum_32_characters_long_12345";
+
+function deriveServerKey(purpose: string): Buffer {
+  const master = process.env.ENCRYPTION_KEY || process.env.BETTER_AUTH_SECRET || DEV_FALLBACK_SECRET;
+  return Buffer.from(
+    crypto.hkdfSync(
+      "sha256",
+      Buffer.from(master.trim(), "utf8"),
+      Buffer.from("nzoai-salt-v1", "utf8"),
+      Buffer.from(purpose, "utf8"),
+      32
+    )
+  );
+}
+
+export function verifyServerHmacToken<T extends Record<string, any>>(token: string, purpose: string): T | null {
+  if (!token || typeof token !== "string") return null;
+  const dotIdx = token.indexOf(".");
+  if (dotIdx <= 0) return null;
+
+  const encodedPayload = token.slice(0, dotIdx);
+  const providedSig = token.slice(dotIdx + 1);
+  const key = deriveServerKey(purpose);
+  const expectedSig = crypto.createHmac("sha256", key).update(encodedPayload).digest("base64url");
+
+  const a = Buffer.from(providedSig, "utf8");
+  const b = Buffer.from(expectedSig, "utf8");
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8")) as T;
+    if (typeof (parsed as any).exp === "number" && Date.now() > (parsed as any).exp) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 const clientMetadata = new WeakMap<WebSocket, ClientMeta>();
@@ -16,7 +69,7 @@ const rooms = new Map<string, Set<WebSocket>>();
 let wssInstance: WebSocketServer | null = null;
 
 export function setupWebSocket(server: Server) {
-  const wss = new WebSocketServer({ server, path: "/ws" });
+  const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 64 * 1024 });
   wssInstance = wss;
 
   const heartbeat = setInterval(() => {
@@ -88,12 +141,16 @@ async function handleMessage(ws: WebSocket, payload: any) {
 
   switch (payload.type) {
     case "join": {
-      const { chatId, role } = payload;
-      if (!chatId || (role !== "user" && role !== "agent")) {
-        return sendError(ws, "Invalid join parameters");
+      const { chatId, role, token } = payload;
+      if (!chatId || (role !== "user" && role !== "agent") || !token) {
+        return sendError(ws, "Authenticated room token is required to join");
       }
 
-      // Check DB chat status
+      const claims = verifyServerHmacToken<RealtimeRoomTokenPayload>(token, "realtime-room-token");
+      if (!claims || claims.chatId !== chatId || claims.role !== role) {
+        return sendError(ws, "Invalid or expired realtime room token");
+      }
+
       const existingChat = await db.query.chat.findFirst({
         where: eq(chat.id, chatId),
       });
@@ -106,18 +163,18 @@ async function handleMessage(ws: WebSocket, payload: any) {
         return sendError(ws, "Chat is not escalated");
       }
 
-      // Join room
       if (!rooms.has(chatId)) {
         rooms.set(chatId, new Set());
       }
       rooms.get(chatId)!.add(ws);
       meta.chatId = chatId;
-      meta.role = role;
+      meta.organizationId = claims.organizationId;
+      meta.role = claims.role;
       clientMetadata.set(ws, meta);
 
-      sendJson(ws, { type: "joined", chatId, role });
+      sendJson(ws, { type: "joined", chatId, role: claims.role });
 
-      if (role === "agent") {
+      if (claims.role === "agent") {
         broadcastToRoom(chatId, { type: "agent_joined", chatId }, ws);
       }
       break;
@@ -130,19 +187,19 @@ async function handleMessage(ws: WebSocket, payload: any) {
     }
 
     case "typing": {
-      const { chatId, role, isTyping } = payload;
-      if (!chatId || !meta.chatId || meta.chatId !== chatId) return;
-      broadcastToRoom(chatId, { type: "typing", chatId, role, isTyping }, ws);
+      const { chatId, isTyping } = payload;
+      if (!chatId || !meta.chatId || meta.chatId !== chatId || !meta.role) return;
+      broadcastToRoom(chatId, { type: "typing", chatId, role: meta.role, isTyping: Boolean(isTyping) }, ws);
       break;
     }
 
     case "message": {
-      const { chatId, text, role } = payload;
-      if (!chatId || !text || !meta.chatId || meta.chatId !== chatId) {
-        return sendError(ws, "Not joined to this chat");
+      const { chatId, text } = payload;
+      const trimmed = typeof text === "string" ? text.trim() : "";
+      if (!chatId || !trimmed || trimmed.length > 4000 || !meta.chatId || meta.chatId !== chatId || !meta.role) {
+        return sendError(ws, "Not authorized or invalid message payload");
       }
 
-      // Verify chat is still escalated
       const activeChat = await db.query.chat.findFirst({
         where: eq(chat.id, chatId),
       });
@@ -151,9 +208,10 @@ async function handleMessage(ws: WebSocket, payload: any) {
         return sendError(ws, "Chat is not escalated");
       }
 
-      const msgRole = role === "agent" ? "human" : "user";
+      // Use authoritative role from verified session metadata, never client message payload
+      const msgRole = meta.role === "agent" ? "human" : "user";
       const newMsgId = uuidv4();
-      const parts = [{ type: "text", text }];
+      const parts = [{ type: "text", text: trimmed }];
       const now = new Date();
 
       await db.insert(message).values({
@@ -164,7 +222,6 @@ async function handleMessage(ws: WebSocket, payload: any) {
         createdAt: now,
       });
 
-      // Broadcast to room including sender
       const outboundMessage = {
         type: "message",
         chatId,
@@ -202,7 +259,6 @@ async function handleLeave(ws: WebSocket, chatId?: string) {
   sendJson(ws, { type: "left", chatId: targetChatId });
 
   if (meta?.role === "agent") {
-    // Check if another agent is still in the room
     let remainingAgents = 0;
     if (room) {
       for (const client of room) {
@@ -224,6 +280,7 @@ async function handleLeave(ws: WebSocket, chatId?: string) {
 
   if (meta) {
     meta.chatId = undefined;
+    meta.organizationId = undefined;
     meta.role = undefined;
   }
 }
@@ -232,7 +289,7 @@ async function handleDisconnect(ws: WebSocket) {
   await handleLeave(ws);
 }
 
-export function broadcastEscalationAlert(chatId: string, alertData: any) {
+export function broadcastEscalationAlert(chatId: string, organizationId: string | null, alertData: any) {
   if (!wssInstance) return;
   const payload = JSON.stringify({
     type: "escalation_alert",
@@ -241,13 +298,17 @@ export function broadcastEscalationAlert(chatId: string, alertData: any) {
     ...alertData,
   });
 
-  // Broadcast to specific room
   broadcastToRoom(chatId, { type: "escalation_alert", chatId, ...alertData });
 
-  // Broadcast to all connected human support agents
+  // Tenant-isolated broadcast: only notify connected human agents belonging to the same organization
+  if (!organizationId) return;
   wssInstance.clients.forEach((client) => {
     const meta = clientMetadata.get(client);
-    if (meta?.role === "agent" && client.readyState === WebSocket.OPEN) {
+    if (
+      meta?.role === "agent" &&
+      meta.organizationId === organizationId &&
+      client.readyState === WebSocket.OPEN
+    ) {
       client.send(payload);
     }
   });

@@ -1,9 +1,6 @@
 import { createServerFileRoute } from "@/lib/server-route";
 import { streamText, convertToCoreMessages } from "ai";
-import { eq } from "drizzle-orm";
-import { db } from "../../../../db";
-import { chatbot, chat } from "../../../../db/schema";
-import { CHAT_MODEL, getChatModel } from "../../../../lib/ai/providers";
+import { resolveChatModelForOrg, sanitizeIncomingChatMessages } from "../../../../lib/ai/providers";
 import { systemPrompt } from "../../../../lib/ai/prompts/system-prompt";
 import { getActiveActionsForChatbot } from "../../../../lib/ai/get-active-tools";
 import { buildActiveTools } from "../../../../lib/ai/build-active-tools";
@@ -15,6 +12,9 @@ import {
 } from "../../../../lib/ai/chat-functions";
 import { generateChatTitle } from "../../../../lib/ai/generate-titles";
 import { checkRateLimit } from "../../../../middlewares/rate-limit";
+import { getClientGeo } from "../../../../lib/security/request-meta";
+import { isOriginAllowedForChatbot } from "../../../../lib/security/cors";
+import { checkOrganizationCredits, recordOrganizationCreditUsage } from "../../../../lib/subscription/credits";
 
 export const ServerRoute = createServerFileRoute("/api/embed/chat/$platformIdentifier").methods({
   OPTIONS: async ({ request }) => {
@@ -25,7 +25,7 @@ export const ServerRoute = createServerFileRoute("/api/embed/chat/$platformIdent
         "Access-Control-Allow-Origin": origin,
         "Access-Control-Allow-Methods": "POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With",
-        "Access-Control-Allow-Credentials": "true",
+        Vary: "Origin",
       },
     });
   },
@@ -36,14 +36,15 @@ export const ServerRoute = createServerFileRoute("/api/embed/chat/$platformIdent
       "Access-Control-Allow-Origin": origin,
       "Access-Control-Allow-Methods": "POST, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
+      Vary: "Origin",
     };
 
     try {
       const { platformIdentifier } = params;
-      const clientIp = request.headers.get("x-forwarded-for") || "127.0.0.1";
+      const geo = getClientGeo(request);
 
-      // 1. Rate limiting (20/min/IP)
-      const rateResult = await checkRateLimit("widget-chat", clientIp, 20, 60);
+      // 1. Rate limiting (20/min/IP per widget)
+      const rateResult = await checkRateLimit("widget-chat", `${platformIdentifier}:${geo.ip}`, 20, 60);
       if (!rateResult.success) {
         return new Response(
           JSON.stringify({ error: "Too many requests. Please wait a minute." }),
@@ -74,50 +75,52 @@ export const ServerRoute = createServerFileRoute("/api/embed/chat/$platformIdent
         });
       }
 
-      // 3. Domain validation (if allowed_domains configured)
-      const allowedDomains = (bot.allowedDomains as string[]) || [];
-      if (allowedDomains.length > 0) {
-        const referer = request.headers.get("referer") || "";
-        const originHeader = request.headers.get("origin") || "";
-        const hostToCheck = originHeader || referer;
+      // 3. Domain validation (including parent ?origin= passed to /bubble or /talk iframe)
+      if (!isOriginAllowedForChatbot(bot.allowedDomains as string[], request)) {
+        return new Response(JSON.stringify({ error: "Origin domain not permitted" }), {
+          status: 403,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
-        let domainAllowed = false;
-        try {
-          if (hostToCheck) {
-            const parsedUrl = new URL(hostToCheck);
-            domainAllowed = allowedDomains.some((d) =>
-              parsedUrl.hostname === d || parsedUrl.hostname.endsWith("." + d)
-            );
-          }
-        } catch (e) {}
-
-        // In dev or localhost, allow
-        if (!domainAllowed && !hostToCheck.includes("localhost") && !hostToCheck.includes("127.0.0.1")) {
-          return new Response(JSON.stringify({ error: "Origin domain not permitted" }), {
-            status: 403,
+      // 4. Credit check (soft-metering by default unless ENFORCE_HARD_CREDIT_LIMIT=true)
+      const creditCheck = await checkOrganizationCredits(bot.organizationId);
+      if (!creditCheck.allowed) {
+        return new Response(
+          JSON.stringify({
+            message: "This support assistant is temporarily unavailable. Please leave your contact details or try again later.",
+          }),
+          {
+            status: 200,
             headers: { ...corsHeaders, "Content-Type": "application/json" },
-          });
-        }
+          }
+        );
       }
 
       const body = await request.json();
-      const { id: chatId, messages } = body;
+      const { id: chatId, messages: rawMessages } = body;
 
-      if (!chatId || !messages || !Array.isArray(messages)) {
+      if (!chatId || typeof chatId !== "string" || !rawMessages || !Array.isArray(rawMessages)) {
         return new Response(JSON.stringify({ error: "Missing required parameters: id, messages" }), {
           status: 400,
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
 
-      // 4. Get or create Chat
+      const messages = sanitizeIncomingChatMessages(rawMessages);
+
+      // 5. Get or create Chat (verifies cross-tenant chat ownership)
       const currentChat = await getOrCreateChat({
         chatId,
         chatbotId: bot.id,
         channel: "widget",
+        metadata: {
+          country: geo.country,
+          city: geo.city,
+          ip: geo.ip,
+        },
       });
 
-      // If escalated, return informative response
       if (currentChat.status === "escalated") {
         return new Response(
           JSON.stringify({ message: "AI responses are disabled. A human agent will join shortly." }),
@@ -128,7 +131,6 @@ export const ServerRoute = createServerFileRoute("/api/embed/chat/$platformIdent
         );
       }
 
-      // Save user message
       const lastUserMsg = messages[messages.length - 1];
       if (lastUserMsg && lastUserMsg.role === "user") {
         const textContent =
@@ -143,13 +145,18 @@ export const ServerRoute = createServerFileRoute("/api/embed/chat/$platformIdent
         }
       }
 
-      // Build tools & prompt
       const actionsMap = await getActiveActionsForChatbot(bot.id);
       const prompt = systemPrompt(bot.name, bot.personality, actionsMap);
       const tools = buildActiveTools(chatId, bot.id, actionsMap);
 
+      const { model: resolvedLanguageModel } = await resolveChatModelForOrg(
+        (bot as any).model,
+        bot.organizationId,
+        { strictTierCheck: false }
+      );
+
       const result = streamText({
-        model: getChatModel((bot as any).model || "gpt-6-luna"),
+        model: resolvedLanguageModel,
         system: prompt,
         messages: convertToCoreMessages(messages),
         tools,
@@ -158,6 +165,7 @@ export const ServerRoute = createServerFileRoute("/api/embed/chat/$platformIdent
           console.error("[api/embed/chat streamText error]:", error);
         },
         onFinish: async ({ response }) => {
+          await recordOrganizationCreditUsage(bot.organizationId, 1);
           if (response?.messages) {
             for (const msg of response.messages) {
               if (msg.role === "assistant") {
@@ -177,7 +185,6 @@ export const ServerRoute = createServerFileRoute("/api/embed/chat/$platformIdent
           return String(err || "An unexpected error occurred");
         },
       });
-      // Attach CORS headers
       for (const [key, value] of Object.entries(corsHeaders)) {
         responseStream.headers.set(key, value);
       }

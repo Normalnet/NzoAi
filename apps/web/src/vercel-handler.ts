@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import crypto from "node:crypto";
 import { handleDevApiRequest } from "./dev-api-dispatcher";
 
 /**
@@ -8,6 +9,9 @@ import { handleDevApiRequest } from "./dev-api-dispatcher";
  * rebuild the real URL regardless of how the platform rewrites req.url.
  */
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
+  const requestId = (req.headers["x-vercel-id"] as string) || crypto.randomUUID();
+  res.setHeader("X-Request-Id", requestId);
+
   try {
     const url = new URL(req.url || "/", "http://internal");
     const forwardedPath = url.searchParams.get("__path");
@@ -21,14 +25,24 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     if (!handled) {
       res.statusCode = 404;
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ error: `API route not found: ${req.url}` }));
+      res.end(JSON.stringify({ error: "API route not found", requestId }));
     }
   } catch (err: any) {
-    console.error("[vercel-api-handler-error]:", err);
+    console.error(
+      JSON.stringify({
+        level: "error",
+        msg: "Unhandled Vercel API handler exception",
+        requestId,
+        method: req.method,
+        url: req.url,
+        error: err?.message || String(err),
+        timestamp: new Date().toISOString(),
+      })
+    );
     if (!res.headersSent) {
       res.statusCode = 500;
       res.setHeader("Content-Type", "application/json");
     }
-    res.end(JSON.stringify({ error: err?.message || "Internal server error" }));
+    res.end(JSON.stringify({ error: "Internal server error", requestId }));
   }
 }

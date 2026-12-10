@@ -117,6 +117,9 @@ function BubbleWidgetPage() {
         } else if (line.startsWith("a:")) {
           try {
             const resultPart = JSON.parse(line.slice(2));
+            if (resultPart.result?.escalated) {
+              setChatStatus("escalated");
+            }
             const found = toolInvocations.find((t) => t.toolCallId === resultPart.toolCallId);
             if (found) {
               found.state = "result";

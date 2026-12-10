@@ -1,7 +1,17 @@
 import { createServerFileRoute } from "@/lib/server-route";
+import { requireSuperAdmin } from "../../middlewares/auth";
 
 export const ServerRoute = createServerFileRoute("/api/neon-function").methods({
-  GET: async () => {
+  GET: async ({ request }) => {
+    try {
+      await requireSuperAdmin(request);
+    } catch (err: any) {
+      return new Response(JSON.stringify({ error: err.message }), {
+        status: err.statusCode || 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
     const neonFunctionUrl = process.env.NEON_FUNCTION_HELLO_BASE_URL;
     if (!neonFunctionUrl) {
       return new Response(JSON.stringify({ error: "NEON_FUNCTION_HELLO_BASE_URL is not configured" }), {

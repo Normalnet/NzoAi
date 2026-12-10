@@ -1,13 +1,14 @@
 import { createServerFileRoute } from "@/lib/server-route";
 import { v4 as uuidv4 } from "uuid";
-import { requireAuthSession } from "../../middlewares/auth";
+import { requireOrgRole } from "../../middlewares/auth";
 import { extractTextFromDocument } from "../../lib/ai/document-chunking";
+import { validateDocumentBuffer } from "../../lib/security/file-validation";
 import { getStorageClient, uploadToStorage } from "@/lib/storage";
 
 export const ServerRoute = createServerFileRoute("/api/upload-documents").methods({
   POST: async ({ request }) => {
     try {
-      await requireAuthSession(request);
+      await requireOrgRole(request, ["owner", "admin"]);
 
       const formData = await request.formData();
       const file = formData.get("file") as File | null;
@@ -22,13 +23,11 @@ export const ServerRoute = createServerFileRoute("/api/upload-documents").method
       }
 
       const buffer = Buffer.from(await file.arrayBuffer());
-      const mime = file.type || "application/octet-stream";
+      const validated = validateDocumentBuffer(buffer, file.name, file.type || "");
 
-      // Direct in-memory extraction (Option 2: Direct PostgreSQL Ingestion)
       let extractedContent = "";
       try {
-        extractedContent = await extractTextFromDocument(buffer, mime, file.name);
-        // Sanitize string (strip null characters for Postgres text storage)
+        extractedContent = await extractTextFromDocument(buffer, validated.mime, file.name);
         extractedContent = extractedContent.replace(/\0/g, "").trim();
       } catch (extractErr: any) {
         return new Response(
@@ -52,8 +51,9 @@ export const ServerRoute = createServerFileRoute("/api/upload-documents").method
       const storageClient = getStorageClient();
       if (storageClient) {
         try {
-          const key = `documents/${uuidv4()}-${file.name.replace(/[^a-zA-Z0-9.-]/g, "_")}`;
-          storageUrl = await uploadToStorage(key, buffer, mime);
+          const safeName = file.name.replace(/[^a-zA-Z0-9.-]/g, "_").slice(0, 80);
+          const key = `documents/${uuidv4()}-${safeName}`;
+          storageUrl = await uploadToStorage(key, buffer, validated.mime);
         } catch (uploadErr) {
           console.warn("[upload-documents] Failed to upload to object storage, using direct fallback:", uploadErr);
         }
@@ -66,14 +66,17 @@ export const ServerRoute = createServerFileRoute("/api/upload-documents").method
           success: true,
           url: internalUrl,
           name: file.name,
-          type: mime,
+          type: validated.mime,
           size: file.size,
           content: extractedContent,
         }),
         { headers: { "Content-Type": "application/json" } }
       );
     } catch (err: any) {
-      return new Response(JSON.stringify({ error: err.message }), { status: err.statusCode || 500 });
+      return new Response(JSON.stringify({ error: err.message }), {
+        status: err.statusCode || 500,
+        headers: { "Content-Type": "application/json" },
+      });
     }
   },
 });

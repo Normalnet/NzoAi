@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { db } from "../../../db";
 import { subscription, user } from "../../../db/schema";
 import { v4 as uuidv4 } from "uuid";
+import { timingSafeHexEqual } from "../../../lib/security/crypto";
 
 export const ServerRoute = createServerFileRoute("/api/webhook/paystack").methods({
   POST: async ({ request }) => {
@@ -12,10 +13,19 @@ export const ServerRoute = createServerFileRoute("/api/webhook/paystack").method
       const signature = request.headers.get("x-paystack-signature");
       const secret = process.env.PAYSTACK_SECRET_KEY;
 
-      // Verify HMAC-SHA512 Signature if secret is configured
-      if (secret && signature) {
+      // Require PAYSTACK_SECRET_KEY outside local development
+      if (!secret) {
+        if (process.env.NODE_ENV !== "development") {
+          console.error("[paystack-webhook] PAYSTACK_SECRET_KEY is not configured; rejecting webhook.");
+          return new Response(JSON.stringify({ error: "Webhook secret not configured" }), { status: 503 });
+        }
+      } else {
+        if (!signature) {
+          console.warn("[paystack-webhook] Missing x-paystack-signature header! Rejecting request.");
+          return new Response(JSON.stringify({ error: "Missing signature" }), { status: 401 });
+        }
         const hash = crypto.createHmac("sha512", secret).update(rawBody).digest("hex");
-        if (hash !== signature) {
+        if (!timingSafeHexEqual(hash, signature)) {
           console.warn("[paystack-webhook] Signature mismatch! Rejecting request.");
           return new Response(JSON.stringify({ error: "Invalid signature" }), { status: 401 });
         }
@@ -50,6 +60,13 @@ export const ServerRoute = createServerFileRoute("/api/webhook/paystack").method
             } else if (userId) {
               existing = await db.query.subscription.findFirst({
                 where: eq(subscription.userId, userId),
+              });
+            }
+
+            // Idempotency guard: skip duplicate processing if this exact reference was already applied
+            if (reference && existing && existing.checkoutId === reference && existing.status === "active") {
+              return new Response(JSON.stringify({ received: true, duplicate: true }), {
+                headers: { "Content-Type": "application/json" },
               });
             }
 

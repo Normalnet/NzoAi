@@ -3,14 +3,35 @@ import { requireSuperAdmin } from "../../../middlewares/auth";
 import { fetchPlatformModelsFromDB, AIModelDefinition } from "../../../lib/ai/models";
 import { db } from "../../../db";
 import { aiModel } from "../../../db/schema";
-import { eq, desc } from "drizzle-orm";
+import { eq } from "drizzle-orm";
+import { encryptSecret, MASKED_SECRET_SENTINEL } from "../../../lib/security/crypto";
+
+function sanitizeSuperadminModels(models: AIModelDefinition[]) {
+  return models.map((m) => ({
+    ...m,
+    hasCustomApiKey: Boolean(m.apiKey || m.hasCustomApiKey),
+    apiKey: m.apiKey || m.hasCustomApiKey ? MASKED_SECRET_SENTINEL : "",
+  }));
+}
+
+async function resolveStoredApiKey(modelId: string, incomingApiKey: string | null | undefined): Promise<string | null> {
+  const trimmed = typeof incomingApiKey === "string" ? incomingApiKey.trim() : "";
+  if (!trimmed) return null;
+  if (trimmed === MASKED_SECRET_SENTINEL) {
+    const existing = await db.query.aiModel.findFirst({
+      where: eq(aiModel.id, modelId),
+    });
+    return existing?.apiKey ?? null;
+  }
+  return encryptSecret(trimmed);
+}
 
 export const ServerRoute = createServerFileRoute("/api/superadmin/models").methods({
   GET: async ({ request }) => {
     try {
       await requireSuperAdmin(request);
       const models = await fetchPlatformModelsFromDB();
-      return new Response(JSON.stringify({ models }), {
+      return new Response(JSON.stringify({ models: sanitizeSuperadminModels(models) }), {
         headers: { "Content-Type": "application/json" },
       });
     } catch (err: any) {
@@ -27,16 +48,20 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/models").metho
       // If array is passed, bulk update
       if (Array.isArray(body?.models)) {
         for (const m of body.models) {
+          const cleanModelId = String(m.id || "").trim().toLowerCase();
+          if (!cleanModelId) continue;
+          const storedApiKey = await resolveStoredApiKey(cleanModelId, m.apiKey);
+
           await db
             .insert(aiModel)
             .values({
-              id: m.id,
+              id: cleanModelId,
               displayName: m.displayName,
               provider: m.provider,
               description: m.description,
               badge: m.badge || null,
               category: m.category || "standard",
-              apiKey: m.apiKey || null,
+              apiKey: storedApiKey,
               apiEndpoint: m.apiEndpoint || null,
               temperature: m.temperature || 70,
               tierRequired: m.tierRequired || "all",
@@ -53,7 +78,7 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/models").metho
                 description: m.description,
                 badge: m.badge || null,
                 category: m.category || "standard",
-                apiKey: m.apiKey || null,
+                apiKey: storedApiKey,
                 apiEndpoint: m.apiEndpoint || null,
                 temperature: m.temperature || 70,
                 tierRequired: m.tierRequired || "all",
@@ -65,7 +90,11 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/models").metho
         }
         const updated = await fetchPlatformModelsFromDB();
         return new Response(
-          JSON.stringify({ success: true, message: "Models updated successfully.", models: updated }),
+          JSON.stringify({
+            success: true,
+            message: "Models updated successfully.",
+            models: sanitizeSuperadminModels(updated),
+          }),
           { headers: { "Content-Type": "application/json" } }
         );
       }
@@ -94,8 +123,8 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/models").metho
       }
 
       const cleanId = id.trim().toLowerCase();
+      const storedApiKey = await resolveStoredApiKey(cleanId, apiKey);
 
-      // If setting this as default, unset other defaults
       if (isDefault) {
         await db.update(aiModel).set({ isDefault: false });
       }
@@ -109,7 +138,7 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/models").metho
           description: description?.trim() || `Advanced ${provider} AI model.`,
           badge: badge?.trim() || null,
           category: category || "standard",
-          apiKey: apiKey?.trim() || null,
+          apiKey: storedApiKey,
           apiEndpoint: apiEndpoint?.trim() || null,
           temperature: typeof temperature === "number" ? temperature : 70,
           tierRequired: tierRequired || "all",
@@ -125,7 +154,7 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/models").metho
             description: description?.trim() || `Advanced ${provider} AI model.`,
             badge: badge?.trim() || null,
             category: category || "standard",
-            apiKey: apiKey?.trim() || null,
+            apiKey: storedApiKey,
             apiEndpoint: apiEndpoint?.trim() || null,
             temperature: typeof temperature === "number" ? temperature : 70,
             tierRequired: tierRequired || "all",
@@ -141,7 +170,7 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/models").metho
         JSON.stringify({
           success: true,
           message: `Model "${displayName}" saved to AI stack successfully.`,
-          models: updatedList,
+          models: sanitizeSuperadminModels(updatedList),
         }),
         { headers: { "Content-Type": "application/json" } }
       );
@@ -150,7 +179,6 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/models").metho
     }
   },
 
-  // Delete a model
   DELETE: async ({ request }) => {
     try {
       await requireSuperAdmin(request);
@@ -171,7 +199,7 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/models").metho
         JSON.stringify({
           success: true,
           message: `Model "${modelId}" removed from platform catalog.`,
-          models: updatedList,
+          models: sanitizeSuperadminModels(updatedList),
         }),
         { headers: { "Content-Type": "application/json" } }
       );
@@ -180,7 +208,6 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/models").metho
     }
   },
 
-  // Toggle active status or default
   PATCH: async ({ request }) => {
     try {
       await requireSuperAdmin(request);
@@ -208,7 +235,7 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/models").metho
       return new Response(
         JSON.stringify({
           success: true,
-          models: updatedList,
+          models: sanitizeSuperadminModels(updatedList),
         }),
         { headers: { "Content-Type": "application/json" } }
       );

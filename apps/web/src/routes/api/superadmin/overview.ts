@@ -44,6 +44,7 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/overview").met
           fetchedUsers,
           fetchedBots,
           fetchedSubs,
+          fetchedMembers,
         ] = await Promise.all([
           db.select({ count: count() }).from(user),
           db.select({ count: count() }).from(organization),
@@ -66,15 +67,23 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/overview").met
             orderBy: [desc(subscription.createdAt)],
             limit: 100,
           }),
+          db.query.member.findMany({
+            limit: 300,
+          }),
         ]);
 
         metrics = {
-          usersCount: totalUsers[0]?.count || 1,
-          organizationsCount: totalOrgs[0]?.count || 1,
-          chatbotsCount: totalBots[0]?.count || 1,
+          usersCount: totalUsers[0]?.count || 0,
+          organizationsCount: totalOrgs[0]?.count || 0,
+          chatbotsCount: totalBots[0]?.count || 0,
           conversationsCount: totalChats[0]?.count || 0,
-          subscriptionsCount: totalSubscriptions[0]?.count || 1,
+          subscriptionsCount: totalSubscriptions[0]?.count || 0,
         };
+
+        const orgById: Record<string, any> = {};
+        for (const o of fetchedOrgs) {
+          orgById[o.id] = o;
+        }
 
         // Map plan tiers from subscriptions to organizations
         const subByOrgId: Record<string, any> = {};
@@ -84,22 +93,52 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/overview").met
           }
         }
 
+        const botCountByOrg: Record<string, number> = {};
+        for (const b of fetchedBots) {
+          botCountByOrg[b.organizationId] = (botCountByOrg[b.organizationId] || 0) + 1;
+        }
+
         allOrgs = fetchedOrgs.map((org) => {
           const sub = subByOrgId[org.id];
+          const resolvedTier = (sub?.productId || "starter").toLowerCase();
+          let parsedMeta: any = null;
+          try {
+            if (org.metadata) {
+              parsedMeta = typeof org.metadata === "string" ? JSON.parse(org.metadata) : org.metadata;
+            }
+          } catch {}
           return {
             ...org,
-            planTier: sub?.productId || "starter",
+            chatbotCount: botCountByOrg[org.id] ?? org.chatbotCount ?? 0,
+            plan: resolvedTier,
+            planTier: resolvedTier,
             subStatus: sub?.status || "active",
+            parsedMetadata: parsedMeta,
           };
         });
 
-        allUsers = fetchedUsers.map((u) => ({
-          id: u.id,
-          name: u.name,
-          email: u.email,
-          role: u.role,
-          createdAt: u.createdAt,
-        }));
+        const memberByUserId: Record<string, any> = {};
+        for (const m of fetchedMembers) {
+          if (!memberByUserId[m.userId]) {
+            memberByUserId[m.userId] = m;
+          }
+        }
+
+        allUsers = fetchedUsers.map((u) => {
+          const m = memberByUserId[u.id];
+          const org = m ? orgById[m.organizationId] : null;
+          return {
+            id: u.id,
+            name: u.name,
+            email: u.email,
+            role: u.role,
+            emailVerified: u.emailVerified,
+            organizationId: org?.id || null,
+            organizationName: org?.name || null,
+            memberRole: m?.role || null,
+            createdAt: u.createdAt,
+          };
+        });
 
         allChatbots = fetchedBots.map((bot) => {
           const org = fetchedOrgs.find((o) => o.id === bot.organizationId);
@@ -120,12 +159,15 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/overview").met
           users: allUsers,
           chatbots: allChatbots,
           platformSettings: {
-            openaiConfigured: Boolean(process.env.OPENAI_API_KEY),
+            openaiConfigured: Boolean(process.env.OPENAI_API_KEY || process.env.NEON_AI_GATEWAY_TOKEN),
             paystackConfigured: Boolean(process.env.PAYSTACK_SECRET_KEY),
             firecrawlConfigured: Boolean(process.env.FIRECRAWL_API_KEY),
             databaseUrlConfigured: Boolean(process.env.DATABASE_URL),
-            superadminEmails: process.env.SUPERADMIN_EMAILS || "founder@nzoai.com,admin@nzoai.com",
-            version: "2.4.0-enterprise",
+            betterAuthSecretConfigured: Boolean(process.env.BETTER_AUTH_SECRET),
+            redisConfigured: Boolean(process.env.REDIS_URL),
+            resendConfigured: Boolean(process.env.RESEND_API_KEY),
+            objectStorageConfigured: Boolean(process.env.AWS_ENDPOINT_URL_S3 && process.env.AWS_ACCESS_KEY_ID),
+            version: "2.5.0-enterprise",
           },
           timestamp: new Date().toISOString(),
         }),

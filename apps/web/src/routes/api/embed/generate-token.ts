@@ -3,18 +3,18 @@ import { eq } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { db } from "../../../db";
 import { chatbot } from "../../../db/schema";
-import { requireAuthSession } from "../../../middlewares/auth";
+import { requireOrgRole } from "../../../middlewares/auth";
 
 export const ServerRoute = createServerFileRoute("/api/embed/generate-token").methods({
   POST: async ({ request }) => {
     try {
-      const authSession = await requireAuthSession(request);
+      const { session: authSession } = await requireOrgRole(request, ["owner", "admin"]);
       const activeBotId = authSession.session.activeChatbotId;
       if (!activeBotId) {
         return new Response(JSON.stringify({ error: "No active chatbot selected" }), { status: 404 });
       }
 
-      const newToken = `embed_${nanoid(4)}`;
+      const newToken = `embed_${nanoid(21)}`;
       const [updated] = await db
         .update(chatbot)
         .set({ embedToken: newToken, updatedAt: new Date() })

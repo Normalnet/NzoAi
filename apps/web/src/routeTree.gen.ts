@@ -13,6 +13,7 @@ import { Route as SuperadminImport } from "./routes/superadmin";
 import { Route as SuperadminLoginImport } from "./routes/(auth)/superadmin-login";
 import { Route as BubbleWidgetIdImport } from "./routes/bubble/$widgetId";
 import { Route as TalkPageIdImport } from "./routes/talk/$pageId";
+import { Route as InviteIdImport } from "./routes/invite/$id";
 
 // Admin
 import { Route as AdminRouteImport } from "./routes/admin/route";
@@ -72,6 +73,12 @@ const BubbleWidgetIdRoute = BubbleWidgetIdImport.update({
 const TalkPageIdRoute = TalkPageIdImport.update({
   id: "/talk/$pageId",
   path: "/talk/$pageId",
+  getParentRoute: () => rootRoute,
+} as any);
+
+const InviteIdRoute = InviteIdImport.update({
+  id: "/invite/$id",
+  path: "/invite/$id",
   getParentRoute: () => rootRoute,
 } as any);
 
@@ -170,6 +177,33 @@ export const routeTree = rootRoute._addFileChildren({
   SuccessRoute,
   BubbleWidgetIdRoute,
   TalkPageIdRoute,
+  InviteIdRoute,
   SuperadminRoute,
   AdminRoute: AdminRouteWithChildren,
 });
+
+declare module "@tanstack/react-router" {
+  interface FileRoutesByPath {
+    "/": { parentRoute: typeof rootRoute };
+    "/(auth)/login": { parentRoute: typeof rootRoute };
+    "/(auth)/register": { parentRoute: typeof rootRoute };
+    "/(auth)/superadmin-login": { parentRoute: typeof rootRoute };
+    "/admin": { parentRoute: typeof rootRoute };
+    "/admin/actions": { parentRoute: typeof AdminRoute };
+    "/admin/activity": { parentRoute: typeof AdminRoute };
+    "/admin/analytics": { parentRoute: typeof AdminRoute };
+    "/admin/chat-history": { parentRoute: typeof AdminRoute };
+    "/admin/knowledge-base": { parentRoute: typeof AdminRoute };
+    "/admin/overview": { parentRoute: typeof AdminRoute };
+    "/admin/playground": { parentRoute: typeof AdminRoute };
+    "/admin/settings": { parentRoute: typeof AdminRoute };
+    "/admin/superadmin": { parentRoute: typeof AdminRoute };
+    "/bubble/$widgetId": { parentRoute: typeof rootRoute };
+    "/choose-plan": { parentRoute: typeof rootRoute };
+    "/invite/$id": { parentRoute: typeof rootRoute };
+    "/onboarding/": { parentRoute: typeof rootRoute };
+    "/success": { parentRoute: typeof rootRoute };
+    "/superadmin": { parentRoute: typeof rootRoute };
+    "/talk/$pageId": { parentRoute: typeof rootRoute };
+  }
+}

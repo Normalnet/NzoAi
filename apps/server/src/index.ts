@@ -1,15 +1,28 @@
 import "dotenv/config";
+import crypto from "node:crypto";
 import express from "express";
 import cors from "cors";
 import { createServer } from "http";
-import { setupWebSocket, broadcastEscalationAlert } from "./lib/websocket.js";
+import { setupWebSocket, broadcastEscalationAlert, verifyServerHmacToken } from "./lib/websocket.js";
 
 const app = express();
 const port = process.env.PORT || 3000;
-const corsOrigin = process.env.CORS_ORIGIN || "*";
+const rawCorsOrigins = (process.env.CORS_ORIGIN || "")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
 
-app.use(cors({ origin: corsOrigin }));
-app.use(express.json());
+app.use(
+  cors({
+    origin:
+      rawCorsOrigins.length > 0 && !rawCorsOrigins.includes("*")
+        ? rawCorsOrigins
+        : process.env.NODE_ENV === "production"
+        ? ["https://nzoai.vercel.app", ...(process.env.BETTER_AUTH_URL ? [process.env.BETTER_AUTH_URL] : [])]
+        : true,
+  })
+);
+app.use(express.json({ limit: "256kb" }));
 
 app.get("/", (_req, res) => {
   res.send("NzoAI Realtime Server running");
@@ -24,12 +37,26 @@ app.get("/api/health", (_req, res) => {
 });
 
 app.post("/api/escalations/notify", (req, res) => {
-  const { chatId, reason, summary } = req.body || {};
-  console.log(`[server] Received escalation notification for chat ${chatId}: ${reason}`);
-  if (chatId) {
-    broadcastEscalationAlert(chatId, { reason, summary });
+  const internalToken = req.header("x-nzoai-internal-token") || "";
+  const claims = verifyServerHmacToken<{ chatId: string; organizationId?: string | null; exp?: number }>(
+    internalToken,
+    "internal-server-notify"
+  );
+
+  if (!claims) {
+    res.status(401).json({ error: "Unauthorized internal notification" });
+    return;
   }
-  res.json({ received: true, chatId, summary });
+
+  const { chatId, organizationId, reason, summary } = req.body || {};
+  const resolvedChatId = claims.chatId || chatId;
+  const resolvedOrgId = claims.organizationId ?? organizationId ?? null;
+
+  console.log(`[server] Verified escalation notification for chat ${resolvedChatId}: ${reason}`);
+  if (resolvedChatId) {
+    broadcastEscalationAlert(resolvedChatId, resolvedOrgId, { reason, summary });
+  }
+  res.json({ received: true, chatId: resolvedChatId, summary });
 });
 
 const server = createServer(app);

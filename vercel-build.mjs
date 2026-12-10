@@ -50,14 +50,50 @@ writeFileSync(
   )
 );
 
-// 3. Routing
+// 3. Routing & Platform Security Headers
+const commonSecurityHeaders = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+};
+
 writeFileSync(
   path.join(out, "config.json"),
   JSON.stringify(
     {
       version: 3,
       routes: [
-        { src: "^/api/?(.*)$", dest: "/api?__path=$1" },
+        // API routes -> bundled serverless function
+        {
+          src: "^/api/?(.*)$",
+          dest: "/api?__path=$1",
+          headers: commonSecurityHeaders,
+        },
+        // Embeddable widget routes -> explicitly permit cross-origin iframe embedding
+        {
+          src: "^/(bubble|talk)/(.*)$",
+          headers: {
+            ...commonSecurityHeaders,
+            "Content-Security-Policy": "frame-ancestors *",
+          },
+          continue: true,
+        },
+        // Admin, Superadmin, and Auth portals -> block clickjacking iframes
+        {
+          src: "^/(admin|superadmin|superadmin-login|login|register|choose-plan|onboarding)(/.*)?$",
+          headers: {
+            ...commonSecurityHeaders,
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": "frame-ancestors 'none'",
+          },
+          continue: true,
+        },
+        // Default baseline headers for static assets & root
+        {
+          src: "^/(.*)$",
+          headers: commonSecurityHeaders,
+          continue: true,
+        },
         { handle: "filesystem" },
         { src: "/(.*)", dest: "/index.html" },
       ],

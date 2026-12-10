@@ -2,6 +2,7 @@ import { eq, and, desc } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 import { db } from "../../db";
 import { chat, message, chatbot } from "../../db/schema";
+import { ChatSDKError } from "../errors";
 
 export async function getOrCreateChat({
   chatId,
@@ -21,6 +22,10 @@ export async function getOrCreateChat({
   });
 
   if (existing) {
+    // Enforce tenant/chatbot boundary so callers cannot inject messages into another chatbot's chatId
+    if (existing.chatbot_id && existing.chatbot_id !== chatbotId) {
+      throw new ChatSDKError("forbidden:chat", "Chat session belongs to a different chatbot", 403);
+    }
     return existing;
   }
 

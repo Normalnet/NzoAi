@@ -1,6 +1,11 @@
 import { createServerFileRoute } from "@/lib/server-route";
 import { requireAuthSession, isSuperAdmin } from "../../../middlewares/auth";
-import { getOrganizationPlan, checkChatbotCreationLimit, checkMemberInvitationLimit } from "../../../lib/subscription/tier-limits";
+import {
+  getOrganizationPlan,
+  checkChatbotCreationLimit,
+  checkMemberInvitationLimit,
+} from "../../../lib/subscription/tier-limits";
+import { checkOrganizationCredits } from "../../../lib/subscription/credits";
 import { db } from "../../../db";
 import { member, user } from "../../../db/schema";
 import { eq, and } from "drizzle-orm";
@@ -23,7 +28,7 @@ export const ServerRoute = createServerFileRoute("/api/subscription/limits").met
             where: and(eq(member.userId, session.user.id), eq(member.organizationId, orgId)),
           });
         }
-      } catch (dbErr) {
+      } catch {
         // DB uninitialized in dev
       }
 
@@ -33,7 +38,6 @@ export const ServerRoute = createServerFileRoute("/api/subscription/limits").met
         role: dbUser?.role || session.user?.role,
       });
 
-      // 3. Fetch plan tier & quotas
       let plan: any = {
         id: "starter",
         name: "Starter",
@@ -43,12 +47,16 @@ export const ServerRoute = createServerFileRoute("/api/subscription/limits").met
       };
       let botLimits: any = { current: 1, max: 1, allowed: false };
       let memberLimits: any = { current: 1, max: 2, allowed: true };
+      let creditStatus: any = { used: 0, limit: 1000, remaining: 1000 };
 
       try {
-        plan = await getOrganizationPlan(orgId);
-        botLimits = await checkChatbotCreationLimit(orgId);
-        memberLimits = await checkMemberInvitationLimit(orgId);
-      } catch (tierErr) {
+        [plan, botLimits, memberLimits, creditStatus] = await Promise.all([
+          getOrganizationPlan(orgId),
+          checkChatbotCreationLimit(orgId),
+          checkMemberInvitationLimit(orgId),
+          checkOrganizationCredits(orgId, session.user?.id),
+        ]);
+      } catch {
         // fallback limits
       }
 
@@ -75,12 +83,17 @@ export const ServerRoute = createServerFileRoute("/api/subscription/limits").met
             chatbots: {
               current: botLimits.current,
               max: superadmin ? 9999 : botLimits.max,
-              canCreateMore: true,
+              canCreateMore: superadmin || Boolean(botLimits.allowed),
             },
             members: {
               current: memberLimits.current,
               max: superadmin ? 9999 : memberLimits.max,
-              canInviteMore: true,
+              canInviteMore: superadmin || Boolean(memberLimits.allowed),
+            },
+            credits: {
+              current: creditStatus.used,
+              max: superadmin ? 999999 : creditStatus.limit,
+              remaining: superadmin ? 999999 : creditStatus.remaining,
             },
           },
         }),

@@ -3,8 +3,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { signIn, signOut } from "../../lib/auth-client";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
-import { Card, CardHeader, CardTitle, CardContent } from "../../components/ui/card";
-import { Lock, Mail, ShieldCheck, Crown, ArrowRight, Sparkles, AlertTriangle } from "lucide-react";
+import { Lock, Mail, ShieldCheck, ArrowRight, Sparkles, AlertTriangle, ArrowLeft } from "lucide-react";
 
 export const Route = createFileRoute("/(auth)/superadmin-login")({
   component: SuperadminLoginPage,
@@ -15,6 +14,8 @@ function SuperadminLoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+
+  const isDev = import.meta.env.DEV;
 
   const fillSuperAdmin = () => {
     setEmail("founder@nzoai.com");
@@ -39,20 +40,19 @@ function SuperadminLoginPage() {
         return;
       }
 
-      // Verify that user possesses superadmin role
-      const limitsRes = await fetch("/api/subscription/limits");
+      const limitsRes = await fetch("/api/subscription/limits", { credentials: "include" });
       if (limitsRes.ok) {
         const limitsData = await limitsRes.json();
         if (!limitsData.isSuperAdmin) {
-          // Sign out immediately if not a superadmin
           await signOut();
-          setError("Access Denied: This portal is restricted to NzoAI Platform Operators. Please use the client portal at /login.");
+          setError(
+            "Access Denied: This account does not have Platform Superadmin privileges. Please use the workspace login."
+          );
           setLoading(false);
           return;
         }
       }
 
-      // Successful verification: Navigate to Superadmin Backoffice
       window.location.href = "/superadmin";
     } catch (err: any) {
       setError(err.message || "An unexpected error occurred");
@@ -61,59 +61,71 @@ function SuperadminLoginPage() {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center p-4 bg-slate-950 font-sans text-slate-100 selection:bg-amber-500 selection:text-slate-900">
-      <Card className="w-full max-w-md shadow-2xl border-slate-800 bg-slate-900/90 backdrop-blur-md">
-        <CardHeader className="text-center pb-2 pt-6">
-          <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-500 flex items-center justify-center mx-auto mb-3 shadow-lg shadow-amber-500/10">
-            <Crown className="w-6 h-6" />
-          </div>
-          <CardTitle className="text-xl font-bold tracking-tight text-white flex items-center justify-center gap-2">
-            <span>NzoAI Master Console</span>
-          </CardTitle>
-          <p className="text-xs text-slate-400 mt-1 max-w-xs mx-auto">
-            Restricted administrative gateway for NzoAI platform founders and operations.
-          </p>
-        </CardHeader>
+    <div className="min-h-screen flex flex-col justify-center items-center p-4 sm:p-6 bg-[#FAFAFB] relative overflow-hidden font-sans text-zinc-900">
+      {/* Subtle Ambient Background Mesh */}
+      <div
+        className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[720px] h-[420px] rounded-full opacity-20 blur-3xl"
+        style={{
+          background: "radial-gradient(circle, #800020 0%, #e11d48 45%, transparent 75%)",
+        }}
+      />
 
-        <CardContent className="p-6 space-y-4">
-          {/* Quick Auto-fill banner for dev */}
-          <div className="p-3 bg-amber-500/10 border border-amber-500/25 rounded-xl text-xs space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-amber-400 flex items-center gap-1.5">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                Founder Master Key
-              </span>
+      <div className="w-full max-w-[420px] relative z-10 space-y-6">
+        {/* Top Brand Pill */}
+        <div className="flex flex-col items-center text-center space-y-3">
+          <Link to="/" className="inline-flex items-center gap-2.5 group">
+            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#800020] to-[#a31238] text-white flex items-center justify-center font-black text-lg shadow-lg shadow-[#800020]/20 group-hover:scale-105 transition-transform">
+              N
+            </div>
+          </Link>
+          <div className="space-y-1">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#800020]/8 border border-[#800020]/15 text-[#800020] text-[11px] font-semibold tracking-wide uppercase">
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>Control Plane Access</span>
+            </div>
+            <h1 className="text-2xl font-extrabold tracking-tight text-zinc-950 pt-1">
+              NzoAI Superadmin
+            </h1>
+            <p className="text-sm text-zinc-500 max-w-xs mx-auto">
+              Authenticate with your operator credentials to manage tenants, AI routing, and infrastructure.
+            </p>
+          </div>
+        </div>
+
+        {/* Main Elevation Card */}
+        <div className="bg-white rounded-2xl border border-zinc-200/80 shadow-[0_2px_8px_rgba(15,23,42,0.04),0_16px_40px_rgba(15,23,42,0.06)] p-6 sm:p-8 space-y-5">
+          {isDev && (
+            <div className="p-3.5 bg-zinc-50 border border-zinc-200/80 rounded-xl text-xs flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-zinc-600">
+                <Sparkles className="w-3.5 h-3.5 text-[#800020] shrink-0" />
+                <span>Local dev seed credentials available</span>
+              </div>
               <button
                 type="button"
                 onClick={fillSuperAdmin}
-                className="text-[11px] font-semibold text-amber-400 hover:text-amber-300 underline flex items-center gap-1"
+                className="text-xs font-semibold text-[#800020] hover:text-[#600018] underline underline-offset-2 shrink-0 cursor-pointer"
               >
-                <Sparkles className="w-3 h-3" />
                 Auto-fill
               </button>
             </div>
-            <div className="grid grid-cols-2 gap-2 text-[11px] text-slate-400 font-mono">
-              <div>Email: <strong className="text-slate-200">founder@nzoai.com</strong></div>
-              <div>Pass: <strong className="text-slate-200">admin123456</strong></div>
-            </div>
-          </div>
+          )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
             {error && (
-              <div className="p-3 rounded-lg bg-red-500/15 border border-red-500/30 text-red-300 text-xs font-medium flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                <span>{error}</span>
+              <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                <span className="leading-relaxed">{error}</span>
               </div>
             )}
 
-            <div className="space-y-1.5 text-xs">
-              <label className="font-medium text-slate-300">Superadmin Email</label>
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-zinc-700">Operator Email</label>
               <div className="relative">
-                <Mail className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+                <Mail className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <Input
                   type="email"
-                  placeholder="founder@nzoai.com"
-                  className="pl-9 h-9 text-xs bg-slate-950/60 border-slate-800 text-white placeholder:text-slate-600 focus-visible:ring-amber-500"
+                  placeholder="operator@yourdomain.com"
+                  className="pl-10 h-10 text-sm bg-zinc-50/50 border-zinc-200 text-zinc-900 placeholder:text-zinc-400 focus-visible:ring-[#800020] rounded-xl"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   required
@@ -121,14 +133,14 @@ function SuperadminLoginPage() {
               </div>
             </div>
 
-            <div className="space-y-1.5 text-xs">
-              <label className="font-medium text-slate-300">Master Password</label>
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-zinc-700">Password</label>
               <div className="relative">
-                <Lock className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+                <Lock className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <Input
                   type="password"
                   placeholder="••••••••••••"
-                  className="pl-9 h-9 text-xs bg-slate-950/60 border-slate-800 text-white placeholder:text-slate-600 focus-visible:ring-amber-500"
+                  className="pl-10 h-10 text-sm bg-zinc-50/50 border-zinc-200 text-zinc-900 placeholder:text-zinc-400 focus-visible:ring-[#800020] rounded-xl"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   required
@@ -138,24 +150,25 @@ function SuperadminLoginPage() {
 
             <Button
               type="submit"
-              className="w-full h-9 text-xs font-bold gap-2 bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-md shadow-amber-500/20"
+              className="w-full h-10 text-sm font-semibold gap-2 bg-[#800020] hover:bg-[#68001a] text-white rounded-xl shadow-md shadow-[#800020]/15 transition-all cursor-pointer"
               disabled={loading}
             >
-              <span>{loading ? "Authenticating Master Session..." : "Access Platform Console"}</span>
-              <ArrowRight className="w-3.5 h-3.5" />
+              <span>{loading ? "Verifying Privileges..." : "Enter Control Center"}</span>
+              <ArrowRight className="w-4 h-4" />
             </Button>
           </form>
+        </div>
 
-          <div className="pt-4 border-t border-slate-800 text-center">
-            <Link
-              to="/login"
-              className="text-xs text-slate-500 hover:text-slate-300 transition-colors"
-            >
-              Not an operator? Return to Client Login
-            </Link>
-          </div>
-        </CardContent>
-      </Card>
+        <div className="text-center">
+          <Link
+            to="/login"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-500 hover:text-zinc-900 transition-colors"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Return to Workspace Sign In</span>
+          </Link>
+        </div>
+      </div>
     </div>
   );
 }

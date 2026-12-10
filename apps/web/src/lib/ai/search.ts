@@ -20,17 +20,6 @@ export async function searchKnowledge(
   threshold: number = 0.2
 ): Promise<KnowledgeResult[]> {
   try {
-    // Check if chatbot has any knowledge rows
-    const countRes = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(knowledge)
-      .where(eq(knowledge.chatbotId, chatbotId));
-
-    const total = Number(countRes[0]?.count ?? 0);
-    if (total === 0) {
-      return [];
-    }
-
     // Generate 768-dim embedding for query
     const queryEmbedding = await generateEmbedding(query);
     if (!queryEmbedding || queryEmbedding.length === 0) {

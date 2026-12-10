@@ -2,15 +2,17 @@ import { createServerFileRoute } from "@/lib/server-route";
 import { streamText, convertToCoreMessages } from "ai";
 import { eq } from "drizzle-orm";
 import { db } from "../../db";
-import { chatbot, chat } from "../../db/schema";
-import { CHAT_MODEL, getChatModel } from "../../lib/ai/providers";
+import { chatbot } from "../../db/schema";
+import { resolveChatModelForOrg, sanitizeIncomingChatMessages } from "../../lib/ai/providers";
 import { systemPrompt } from "../../lib/ai/prompts/system-prompt";
 import { getActiveActionsForChatbot } from "../../lib/ai/get-active-tools";
 import { buildActiveTools } from "../../lib/ai/build-active-tools";
 import { getOrCreateChat, saveUserMessage, saveAssistantMessage } from "../../lib/ai/chat-functions";
 import { generateChatTitle } from "../../lib/ai/generate-titles";
-import { requireAuthSession } from "../../middlewares/auth";
+import { isSuperAdmin, requireAuthSession } from "../../middlewares/auth";
 import { checkRateLimit } from "../../middlewares/rate-limit";
+import { getClientIp } from "../../lib/security/request-meta";
+import { checkOrganizationCredits, recordOrganizationCreditUsage } from "../../lib/subscription/credits";
 
 export const ServerRoute = createServerFileRoute("/api/chat").methods({
   POST: async ({ request }) => {
@@ -22,9 +24,8 @@ export const ServerRoute = createServerFileRoute("/api/chat").methods({
         return new Response(JSON.stringify({ error: "No active chatbot selected" }), { status: 404 });
       }
 
-      // Rate limit check
-      const clientIp = request.headers.get("x-forwarded-for") || "127.0.0.1";
-      const rateResult = await checkRateLimit("playground-chat", clientIp, 30, 60);
+      const clientIp = getClientIp(request);
+      const rateResult = await checkRateLimit("playground-chat", `${authSession.user.id}:${clientIp}`, 30, 60);
       if (!rateResult.success) {
         return new Response(JSON.stringify({ error: "Rate limit exceeded. Please wait a moment." }), {
           status: 429,
@@ -33,11 +34,13 @@ export const ServerRoute = createServerFileRoute("/api/chat").methods({
       }
 
       const body = await request.json();
-      const { id: chatId, messages, model: requestedModel } = body;
+      const { id: chatId, messages: rawMessages, model: requestedModel } = body;
 
-      if (!chatId || !messages || !Array.isArray(messages)) {
+      if (!chatId || typeof chatId !== "string" || !rawMessages || !Array.isArray(rawMessages)) {
         return new Response(JSON.stringify({ error: "Missing required parameters: id, messages" }), { status: 400 });
       }
+
+      const messages = sanitizeIncomingChatMessages(rawMessages);
 
       const bot = await db.query.chatbot.findFirst({
         where: eq(chatbot.id, activeBotId),
@@ -47,7 +50,28 @@ export const ServerRoute = createServerFileRoute("/api/chat").methods({
         return new Response(JSON.stringify({ error: "Chatbot not found" }), { status: 404 });
       }
 
-      // Check or create chat record
+      const superadmin = isSuperAdmin(authSession.user);
+      if (!superadmin) {
+        const creditCheck = await checkOrganizationCredits(bot.organizationId, authSession.user.id);
+        if (!creditCheck.allowed) {
+          return new Response(
+            JSON.stringify({
+              error: `Monthly credit limit reached (${creditCheck.used}/${creditCheck.limit}). Please upgrade your workspace plan.`,
+            }),
+            { status: 402, headers: { "Content-Type": "application/json" } }
+          );
+        }
+      }
+
+      const { model: resolvedLanguageModel } = await resolveChatModelForOrg(
+        requestedModel || (bot as any).model,
+        bot.organizationId,
+        {
+          strictTierCheck: Boolean(requestedModel),
+          bypassTierCheck: superadmin,
+        }
+      );
+
       const currentChat = await getOrCreateChat({
         chatId,
         chatbotId: activeBotId,
@@ -55,7 +79,6 @@ export const ServerRoute = createServerFileRoute("/api/chat").methods({
         channel: "web",
       });
 
-      // In Playground (channel === "web"), allow the admin to continue testing even if a previous turn tested escalation
       if (currentChat.status === "escalated" && currentChat.channel !== "web") {
         return new Response(
           JSON.stringify({ message: "AI responses are disabled while a human agent is active." }),
@@ -63,7 +86,6 @@ export const ServerRoute = createServerFileRoute("/api/chat").methods({
         );
       }
 
-      // Save user message to DB
       const lastUserMsg = messages[messages.length - 1];
       if (lastUserMsg && lastUserMsg.role === "user") {
         const textContent =
@@ -73,19 +95,17 @@ export const ServerRoute = createServerFileRoute("/api/chat").methods({
 
         await saveUserMessage(chatId, [{ type: "text", text: textContent }]);
 
-        // Generate title if new chat
         if (messages.length <= 1) {
           generateChatTitle(chatId, textContent);
         }
       }
 
-      // Build active tools and system prompt
       const actionsMap = await getActiveActionsForChatbot(activeBotId);
       const prompt = systemPrompt(bot.name, bot.personality, actionsMap);
       const tools = buildActiveTools(chatId, activeBotId, actionsMap);
 
       const result = streamText({
-        model: getChatModel(requestedModel || (bot as any).model || "gpt-6-luna"),
+        model: resolvedLanguageModel,
         system: prompt,
         messages: convertToCoreMessages(messages),
         tools,
@@ -94,7 +114,7 @@ export const ServerRoute = createServerFileRoute("/api/chat").methods({
           console.error("[api/chat streamText error]:", error);
         },
         onFinish: async ({ response }) => {
-          // Save assistant message and tool parts to DB
+          await recordOrganizationCreditUsage(bot.organizationId, 1, authSession.user.id);
           if (response?.messages) {
             for (const msg of response.messages) {
               if (msg.role === "assistant") {

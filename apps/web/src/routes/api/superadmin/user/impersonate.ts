@@ -6,15 +6,17 @@ import { eq } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 import { nanoid } from "nanoid";
 import crypto from "node:crypto";
+import { getMasterSecret, signHmacToken } from "../../../../lib/security/crypto";
+import { recordAuditLog } from "../../../../lib/audit";
 
 export const ServerRoute = createServerFileRoute("/api/superadmin/user/impersonate").methods({
   POST: async ({ request }) => {
     try {
-      await requireSuperAdmin(request);
+      const superSession = await requireSuperAdmin(request);
       const body = await request.json();
       const { userId } = body;
 
-      if (!userId) {
+      if (!userId || typeof userId !== "string") {
         return new Response(JSON.stringify({ error: "userId is required." }), {
           status: 400,
           headers: { "Content-Type": "application/json" },
@@ -32,7 +34,6 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/user/impersona
         });
       }
 
-      // Find user's organization and chatbot
       let activeOrgId: string | undefined = undefined;
       let activeBotId: string | undefined = undefined;
 
@@ -48,10 +49,11 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/user/impersona
         if (bot) activeBotId = bot.id;
       }
 
-      // Create new session token for the target user
+      // Cap impersonation session lifetime to 1 hour (3600s) for least-privilege security
+      const maxAgeSeconds = 60 * 60;
       const sessionId = uuidv4();
       const sessionToken = nanoid(32);
-      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
+      const expiresAt = new Date(Date.now() + maxAgeSeconds * 1000);
 
       await db.insert(session).values({
         id: sessionId,
@@ -64,6 +66,21 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/user/impersona
         updatedAt: new Date(),
       });
 
+      await recordAuditLog({
+        request,
+        actorUserId: superSession.user?.id,
+        actorEmail: superSession.user?.email,
+        action: "superadmin.user.impersonate",
+        targetType: "user",
+        targetId: targetUser.id,
+        organizationId: activeOrgId || null,
+        metadata: {
+          targetEmail: targetUser.email,
+          impersonationSessionId: sessionId,
+          expiresAt: expiresAt.toISOString(),
+        },
+      });
+
       const response = new Response(
         JSON.stringify({
           success: true,
@@ -73,21 +90,46 @@ export const ServerRoute = createServerFileRoute("/api/superadmin/user/impersona
         { headers: { "Content-Type": "application/json" } }
       );
 
-      // Sign session token with HMAC-SHA256 matching Better Auth's signed cookie format
-      const secret =
-        process.env.BETTER_AUTH_SECRET ||
-        "a_very_secret_key_minimum_32_characters_long_12345";
+      const secret = getMasterSecret();
       const signature = crypto
         .createHmac("sha256", secret)
         .update(sessionToken)
         .digest("base64");
       const signedCookieValue = encodeURIComponent(`${sessionToken}.${signature}`);
 
-      // Set session cookie for seamless takeover
+      const isHttps =
+        new URL(request.url).protocol === "https:" ||
+        request.headers.get("x-forwarded-proto") === "https";
+      const secureAttr = isHttps ? "; Secure" : "";
+
+      // Set Better Auth cookie (and __Secure- prefixed variant on HTTPS Vercel deployments)
       response.headers.append(
         "Set-Cookie",
-        `better-auth.session_token=${signedCookieValue}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}`
+        `better-auth.session_token=${signedCookieValue}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secureAttr}`
       );
+      if (isHttps) {
+        response.headers.append(
+          "Set-Cookie",
+          `__Secure-better-auth.session_token=${signedCookieValue}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}; Secure`
+        );
+      }
+
+      // Store signed return marker so the superadmin session can be audited / restored cleanly
+      if (superSession.session?.token) {
+        const returnToken = signHmacToken(
+          {
+            originalSessionToken: superSession.session.token,
+            impersonatedSessionId: sessionId,
+            actorUserId: superSession.user?.id,
+            exp: Date.now() + maxAgeSeconds * 1000,
+          },
+          "superadmin-impersonate-return"
+        );
+        response.headers.append(
+          "Set-Cookie",
+          `nzoai.superadmin_return=${returnToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secureAttr}`
+        );
+      }
 
       return response;
     } catch (err: any) {

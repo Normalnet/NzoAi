@@ -37,9 +37,16 @@ export const ServerRoute = createServerFileRoute("/api/checkout").methods({
 
     const paystackSecret = process.env.PAYSTACK_SECRET_KEY;
 
-    // Development fallback if Paystack secret is not configured
+    // Development-only fallback if Paystack secret is not configured
     if (!paystackSecret) {
-      console.warn("[checkout] PAYSTACK_SECRET_KEY is not set. Simulating instant local subscription.");
+      if (process.env.NODE_ENV !== "development") {
+        console.error("[checkout] PAYSTACK_SECRET_KEY is not configured in production.");
+        return new Response(
+          JSON.stringify({ error: "Billing gateway is not configured. Please contact support." }),
+          { status: 503, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      console.warn("[checkout] PAYSTACK_SECRET_KEY is not set (dev mode). Simulating instant local subscription.");
       if (orgId) {
         const subId = `sub_mock_${uuidv4().slice(0, 8)}`;
         const existing = await db.query.subscription.findFirst({

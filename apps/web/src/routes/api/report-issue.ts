@@ -1,9 +1,13 @@
 import { createServerFileRoute } from "@/lib/server-route";
+import { eq } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 import { db } from "../../db";
-import { issueReport } from "../../db/schema";
+import { issueReport, chatbot } from "../../db/schema";
 import { getSessionFromRequest } from "../../middlewares/auth";
 import { getChatbotByEmbedTokenOrName } from "../../lib/ai/chat-functions";
+import { checkRateLimit } from "../../middlewares/rate-limit";
+import { getClientGeo } from "../../lib/security/request-meta";
+import { isOriginAllowedForChatbot } from "../../lib/security/cors";
 
 export const ServerRoute = createServerFileRoute("/api/report-issue").methods({
   OPTIONS: async ({ request }) => {
@@ -14,6 +18,7 @@ export const ServerRoute = createServerFileRoute("/api/report-issue").methods({
         "Access-Control-Allow-Origin": origin,
         "Access-Control-Allow-Methods": "POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type",
+        Vary: "Origin",
       },
     });
   },
@@ -23,52 +28,74 @@ export const ServerRoute = createServerFileRoute("/api/report-issue").methods({
     const corsHeaders = {
       "Access-Control-Allow-Origin": origin,
       "Content-Type": "application/json",
+      Vary: "Origin",
     };
 
     try {
+      const geo = getClientGeo(request);
+      const rate = await checkRateLimit("widget-issues", geo.ip, 10, 60);
+      if (!rate.success) {
+        return new Response(JSON.stringify({ error: "Too many reports. Please wait a minute." }), {
+          status: 429,
+          headers: { ...corsHeaders, "Retry-After": String(rate.reset) },
+        });
+      }
+
       const body = await request.json();
       const { title, description, screenshot, email, embedToken, chatbotId: explicitBotId } = body;
 
-      if (!title || !description) {
+      if (!title || typeof title !== "string" || !description || typeof description !== "string") {
         return new Response(JSON.stringify({ error: "title and description are required" }), {
           status: 400,
           headers: corsHeaders,
         });
       }
 
-      let targetBotId = explicitBotId;
-
-      if (!targetBotId && embedToken) {
-        const bot = await getChatbotByEmbedTokenOrName(embedToken);
-        if (bot) targetBotId = bot.id;
+      let resolvedBot = embedToken ? await getChatbotByEmbedTokenOrName(embedToken) : null;
+      if (!resolvedBot && explicitBotId) {
+        resolvedBot = (await db.query.chatbot.findFirst({ where: eq(chatbot.id, explicitBotId) })) || null;
       }
 
-      if (!targetBotId) {
+      let isAuthenticatedSession = false;
+      if (!resolvedBot) {
         const session = await getSessionFromRequest(request);
-        targetBotId = session?.session.activeChatbotId;
+        if (session?.session?.activeChatbotId) {
+          isAuthenticatedSession = true;
+          resolvedBot =
+            (await db.query.chatbot.findFirst({ where: eq(chatbot.id, session.session.activeChatbotId) })) || null;
+        }
       }
 
-      if (!targetBotId) {
+      if (!resolvedBot) {
         return new Response(JSON.stringify({ error: "Target chatbot not resolved" }), {
           status: 400,
           headers: corsHeaders,
         });
       }
 
-      const clientIp = request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "";
-      const country = request.headers.get("cf-ipcountry") || "GH";
-      const city = request.headers.get("cf-ipcity") || "Accra";
+      if (!isAuthenticatedSession && !isOriginAllowedForChatbot(resolvedBot.allowedDomains as string[], request)) {
+        return new Response(JSON.stringify({ error: "Origin domain not permitted" }), {
+          status: 403,
+          headers: corsHeaders,
+        });
+      }
+
+      const safeScreenshot =
+        typeof screenshot === "string" &&
+        (screenshot.startsWith("https://") || screenshot.startsWith("/api/assets/") || screenshot.startsWith("data:image/"))
+          ? screenshot.slice(0, 500_000)
+          : null;
 
       const [created] = await db
         .insert(issueReport)
         .values({
           id: uuidv4(),
-          chatbotId: targetBotId,
-          title,
-          description,
-          screenshot: screenshot || null,
-          email: email || null,
-          location: { ip: clientIp, country, city },
+          chatbotId: resolvedBot.id,
+          title: title.trim().slice(0, 250),
+          description: description.trim().slice(0, 4000),
+          screenshot: safeScreenshot,
+          email: typeof email === "string" ? email.trim().slice(0, 250) : null,
+          location: { ip: geo.ip, country: geo.country, city: geo.city },
         })
         .returning();
 

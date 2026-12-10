@@ -1,0 +1,40 @@
+name: Production Readiness CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  verify:
+    name: Typecheck, Security Tests & Vercel Build Bundle
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable Corepack & pnpm
+        run: corepack enable
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build shared store package
+        run: pnpm --filter @nzoai/store build
+
+      - name: Run TypeScript type checks across monorepo
+        run: pnpm check-types
+
+      - name: Run security & architecture unit tests
+        run: pnpm test
+
+      - name: Verify Vercel Build Output API v3 bundle
+        run: node vercel-build.mjs

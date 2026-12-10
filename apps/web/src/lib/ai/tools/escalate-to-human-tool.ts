@@ -5,6 +5,7 @@ import { db } from "../../../db";
 import { chat, chatbot, member, user } from "../../../db/schema";
 import { CHAT_MODEL } from "../providers";
 import { Resend } from "resend";
+import { escapeHtml, signHmacToken } from "../../security/crypto";
 
 export function createEscalateToHumanTool(chatId: string, chatbotId: string) {
   return tool({
@@ -55,22 +56,28 @@ export function createEscalateToHumanTool(chatId: string, chatbotId: string) {
 
           const recipientEmails = members.map((m) => m.email).filter(Boolean);
 
+          const safeBotName = escapeHtml(currentBot.name);
+          const safeChatId = escapeHtml(chatId);
+          const safeReason = escapeHtml(reason);
+          const safeSummary = escapeHtml(summary);
+          const fromAddr = process.env.EMAIL_FROM_ALERTS || "escalation@nzoai.com";
+
           // Batch in chunks of 50 (Resend limit)
           for (let i = 0; i < recipientEmails.length; i += 50) {
             const batch = recipientEmails.slice(i, i + 50);
             if (batch.length > 0) {
               await resend.emails.send({
-                from: "escalation@nzoai.com",
+                from: fromAddr,
                 to: batch,
                 subject: `[Escalation] Visitor requesting human assistance - ${currentBot.name}`,
                 html: `
                   <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
                     <h2 style="color: #800020;">Chat Escalation Alert</h2>
-                    <p>A visitor has requested human support for chatbot <strong>${currentBot.name}</strong>.</p>
+                    <p>A visitor has requested human support for chatbot <strong>${safeBotName}</strong>.</p>
                     <div style="background: #f4f4f5; padding: 16px; border-radius: 8px; margin: 16px 0;">
-                      <p><strong>Chat ID:</strong> ${chatId}</p>
-                      <p><strong>Reason:</strong> ${reason}</p>
-                      <p><strong>Summary:</strong> ${summary}</p>
+                      <p><strong>Chat ID:</strong> ${safeChatId}</p>
+                      <p><strong>Reason:</strong> ${safeReason}</p>
+                      <p><strong>Summary:</strong> ${safeSummary}</p>
                     </div>
                     <p>Open your NzoAI dashboard to join and reply to the customer in real time.</p>
                   </div>
@@ -83,14 +90,30 @@ export function createEscalateToHumanTool(chatId: string, chatbotId: string) {
         }
       }
 
-      // 5. Notify the realtime server service using the bound SERVER_URL
+      // 5. Notify the realtime server service using the bound SERVER_URL with signed internal auth token
       const serverUrl = process.env.SERVER_URL || (process.env.NODE_ENV !== "production" ? "http://localhost:3000" : undefined);
       if (serverUrl) {
         try {
+          const internalToken = signHmacToken(
+            {
+              chatId,
+              organizationId: currentBot?.organizationId || null,
+              exp: Date.now() + 60_000,
+            },
+            "internal-server-notify"
+          );
           await fetch(new URL("/api/escalations/notify", serverUrl), {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ chatId, reason, summary }),
+            headers: {
+              "Content-Type": "application/json",
+              "X-NzoAI-Internal-Token": internalToken,
+            },
+            body: JSON.stringify({
+              chatId,
+              organizationId: currentBot?.organizationId || null,
+              reason,
+              summary,
+            }),
           });
         } catch (serverErr) {
           console.warn("[escalation] Failed to notify internal server service:", serverErr);

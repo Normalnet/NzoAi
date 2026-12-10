@@ -2,9 +2,12 @@ import { createServerFileRoute } from "@/lib/server-route";
 import { eq, desc } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 import { db } from "../../db";
-import { visitorAnalytics } from "../../db/schema";
+import { visitorAnalytics, chatbot } from "../../db/schema";
 import { getSessionFromRequest, requireAuthSession } from "../../middlewares/auth";
 import { getChatbotByEmbedTokenOrName } from "../../lib/ai/chat-functions";
+import { checkRateLimit } from "../../middlewares/rate-limit";
+import { getClientGeo } from "../../lib/security/request-meta";
+import { isOriginAllowedForChatbot } from "../../lib/security/cors";
 
 export const ServerRoute = createServerFileRoute("/api/visitor-analytics").methods({
   OPTIONS: async ({ request }) => {
@@ -15,6 +18,7 @@ export const ServerRoute = createServerFileRoute("/api/visitor-analytics").metho
         "Access-Control-Allow-Origin": origin,
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type",
+        Vary: "Origin",
       },
     });
   },
@@ -47,39 +51,59 @@ export const ServerRoute = createServerFileRoute("/api/visitor-analytics").metho
     const corsHeaders = {
       "Access-Control-Allow-Origin": origin,
       "Content-Type": "application/json",
+      Vary: "Origin",
     };
 
     try {
+      const geo = getClientGeo(request);
+      const rate = await checkRateLimit("widget-analytics", geo.ip, 60, 60);
+      if (!rate.success) {
+        return new Response(JSON.stringify({ error: "Rate limit exceeded" }), {
+          status: 429,
+          headers: { ...corsHeaders, "Retry-After": String(rate.reset) },
+        });
+      }
+
       const body = await request.json();
       const { visitorId, event, durationMs, extra, embedToken, chatbotId: explicitBotId } = body;
 
-      if (!visitorId || !event) {
+      if (!visitorId || typeof visitorId !== "string" || !event || typeof event !== "string") {
         return new Response(JSON.stringify({ error: "visitorId and event are required" }), {
           status: 400,
           headers: corsHeaders,
         });
       }
 
-      let targetBotId = explicitBotId;
-      if (!targetBotId && embedToken) {
-        const bot = await getChatbotByEmbedTokenOrName(embedToken);
-        if (bot) targetBotId = bot.id;
+      let resolvedBot = embedToken ? await getChatbotByEmbedTokenOrName(embedToken) : null;
+      if (!resolvedBot && explicitBotId) {
+        resolvedBot = (await db.query.chatbot.findFirst({ where: eq(chatbot.id, explicitBotId) })) || null;
       }
-      if (!targetBotId) {
+
+      let isAuthenticatedSession = false;
+      if (!resolvedBot) {
         const session = await getSessionFromRequest(request);
-        targetBotId = session?.session.activeChatbotId;
+        if (session?.session?.activeChatbotId) {
+          isAuthenticatedSession = true;
+          resolvedBot =
+            (await db.query.chatbot.findFirst({ where: eq(chatbot.id, session.session.activeChatbotId) })) || null;
+        }
       }
-      if (!targetBotId) {
+
+      if (!resolvedBot) {
         return new Response(JSON.stringify({ error: "Target chatbot not resolved" }), {
           status: 400,
           headers: corsHeaders,
         });
       }
 
-      const clientIp = request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "";
-      const country = request.headers.get("cf-ipcountry") || "GH";
-      const city = request.headers.get("cf-ipcity") || "Accra";
-      const referer = request.headers.get("referer") || "";
+      if (!isAuthenticatedSession && !isOriginAllowedForChatbot(resolvedBot.allowedDomains as string[], request)) {
+        return new Response(JSON.stringify({ error: "Origin domain not permitted" }), {
+          status: 403,
+          headers: corsHeaders,
+        });
+      }
+
+      const referer = (request.headers.get("referer") || "").slice(0, 500);
       const userAgent = request.headers.get("user-agent") || "";
 
       let device = "Desktop";
@@ -91,16 +115,17 @@ export const ServerRoute = createServerFileRoute("/api/visitor-analytics").metho
         .insert(visitorAnalytics)
         .values({
           id: uuidv4(),
-          chatbotId: targetBotId,
-          visitorId,
-          event,
-          durationMs: Number(durationMs || 0),
+          chatbotId: resolvedBot.id,
+          visitorId: visitorId.trim().slice(0, 128),
+          event: event.trim().slice(0, 64),
+          durationMs: Math.max(0, Math.min(86_400_000, Number(durationMs || 0))),
           device,
-          city,
-          country,
-          ip: clientIp,
+          city: geo.city,
+          region: geo.region,
+          country: geo.country,
+          ip: geo.ip,
           referer,
-          extra: extra || {},
+          extra: extra && typeof extra === "object" ? extra : {},
         })
         .returning();
 

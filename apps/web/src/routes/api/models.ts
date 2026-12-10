@@ -5,7 +5,11 @@ export const ServerRoute = createServerFileRoute("/api/models").methods({
   GET: async () => {
     try {
       const allModels = await fetchPlatformModelsFromDB();
-      const activeModels = allModels.filter((m) => m.isActive);
+      // Never expose apiKey or apiEndpoint to client/public callers
+      const activeModels = allModels
+        .filter((m) => m.isActive)
+        .map(({ apiKey: _k, apiEndpoint: _e, hasCustomApiKey: _h, ...safeModel }) => safeModel);
+
       return new Response(JSON.stringify({ models: activeModels }), {
         headers: { "Content-Type": "application/json" },
       });

@@ -1,9 +1,13 @@
 import { createServerFileRoute } from "@/lib/server-route";
+import { eq } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 import { db } from "../../db";
-import { feedback } from "../../db/schema";
+import { feedback, chatbot } from "../../db/schema";
 import { getSessionFromRequest } from "../../middlewares/auth";
 import { getChatbotByEmbedTokenOrName } from "../../lib/ai/chat-functions";
+import { checkRateLimit } from "../../middlewares/rate-limit";
+import { getClientGeo } from "../../lib/security/request-meta";
+import { isOriginAllowedForChatbot } from "../../lib/security/cors";
 
 export const ServerRoute = createServerFileRoute("/api/feedback").methods({
   OPTIONS: async ({ request }) => {
@@ -14,6 +18,7 @@ export const ServerRoute = createServerFileRoute("/api/feedback").methods({
         "Access-Control-Allow-Origin": origin,
         "Access-Control-Allow-Methods": "POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type",
+        Vary: "Origin",
       },
     });
   },
@@ -23,52 +28,70 @@ export const ServerRoute = createServerFileRoute("/api/feedback").methods({
     const corsHeaders = {
       "Access-Control-Allow-Origin": origin,
       "Content-Type": "application/json",
+      Vary: "Origin",
     };
 
     try {
+      const geo = getClientGeo(request);
+      const rate = await checkRateLimit("widget-feedback", geo.ip, 15, 60);
+      if (!rate.success) {
+        return new Response(JSON.stringify({ error: "Too many submissions. Please wait a minute." }), {
+          status: 429,
+          headers: { ...corsHeaders, "Retry-After": String(rate.reset) },
+        });
+      }
+
       const body = await request.json();
       const { email, subject, message, rating, embedToken, chatbotId: explicitBotId } = body;
 
-      if (!message) {
+      if (!message || typeof message !== "string") {
         return new Response(JSON.stringify({ error: "message is required" }), {
           status: 400,
           headers: corsHeaders,
         });
       }
 
-      let targetBotId = explicitBotId;
-
-      if (!targetBotId && embedToken) {
-        const bot = await getChatbotByEmbedTokenOrName(embedToken);
-        if (bot) targetBotId = bot.id;
+      let resolvedBot = embedToken ? await getChatbotByEmbedTokenOrName(embedToken) : null;
+      if (!resolvedBot && explicitBotId) {
+        resolvedBot = (await db.query.chatbot.findFirst({ where: eq(chatbot.id, explicitBotId) })) || null;
       }
 
-      if (!targetBotId) {
+      let isAuthenticatedSession = false;
+      if (!resolvedBot) {
         const session = await getSessionFromRequest(request);
-        targetBotId = session?.session.activeChatbotId;
+        if (session?.session?.activeChatbotId) {
+          isAuthenticatedSession = true;
+          resolvedBot =
+            (await db.query.chatbot.findFirst({ where: eq(chatbot.id, session.session.activeChatbotId) })) || null;
+        }
       }
 
-      if (!targetBotId) {
+      if (!resolvedBot) {
         return new Response(JSON.stringify({ error: "Target chatbot not resolved" }), {
           status: 400,
           headers: corsHeaders,
         });
       }
 
-      const clientIp = request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "";
-      const country = request.headers.get("cf-ipcountry") || "GH";
-      const city = request.headers.get("cf-ipcity") || "Accra";
+      if (!isAuthenticatedSession && !isOriginAllowedForChatbot(resolvedBot.allowedDomains as string[], request)) {
+        return new Response(JSON.stringify({ error: "Origin domain not permitted" }), {
+          status: 403,
+          headers: corsHeaders,
+        });
+      }
+
+      const parsedRating = rating !== undefined && rating !== null ? Math.min(5, Math.max(1, Math.round(Number(rating)))) : null;
 
       const [created] = await db
         .insert(feedback)
         .values({
           id: uuidv4(),
-          chatbotId: targetBotId,
-          email: email || null,
-          subject: subject || null,
-          message,
-          rating: rating ? Number(rating) : null,
-          location: { ip: clientIp, country, city },
+          chatbotId: resolvedBot.id,
+          email: typeof email === "string" ? email.trim().slice(0, 250) : null,
+          subject: typeof subject === "string" ? subject.trim().slice(0, 250) : null,
+          message: message.trim().slice(0, 4000),
+          rating: Number.isNaN(parsedRating as number) ? null : parsedRating,
+          location: { ip: geo.ip, country: geo.country, city: geo.city },
         })
         .returning();
 

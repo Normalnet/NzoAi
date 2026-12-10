@@ -1,9 +1,13 @@
 import { createServerFileRoute } from "@/lib/server-route";
+import { eq } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 import { db } from "../../db";
 import { lead, chatbot } from "../../db/schema";
 import { getSessionFromRequest } from "../../middlewares/auth";
 import { getChatbotByEmbedTokenOrName } from "../../lib/ai/chat-functions";
+import { checkRateLimit } from "../../middlewares/rate-limit";
+import { getClientGeo } from "../../lib/security/request-meta";
+import { isOriginAllowedForChatbot } from "../../lib/security/cors";
 
 export const ServerRoute = createServerFileRoute("/api/leads").methods({
   OPTIONS: async ({ request }) => {
@@ -14,6 +18,7 @@ export const ServerRoute = createServerFileRoute("/api/leads").methods({
         "Access-Control-Allow-Origin": origin,
         "Access-Control-Allow-Methods": "POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type",
+        Vary: "Origin",
       },
     });
   },
@@ -23,51 +28,67 @@ export const ServerRoute = createServerFileRoute("/api/leads").methods({
     const corsHeaders = {
       "Access-Control-Allow-Origin": origin,
       "Content-Type": "application/json",
+      Vary: "Origin",
     };
 
     try {
+      const geo = getClientGeo(request);
+      const rate = await checkRateLimit("widget-leads", geo.ip, 15, 60);
+      if (!rate.success) {
+        return new Response(JSON.stringify({ error: "Too many submissions. Please wait a minute." }), {
+          status: 429,
+          headers: { ...corsHeaders, "Retry-After": String(rate.reset) },
+        });
+      }
+
       const body = await request.json();
       const { name, contact, message, embedToken, chatbotId: explicitBotId } = body;
 
-      if (!name || !contact) {
+      if (!name || typeof name !== "string" || !contact || typeof contact !== "string") {
         return new Response(JSON.stringify({ error: "name and contact are required" }), {
           status: 400,
           headers: corsHeaders,
         });
       }
 
-      let targetBotId = explicitBotId;
-
-      if (!targetBotId && embedToken) {
-        const bot = await getChatbotByEmbedTokenOrName(embedToken);
-        if (bot) targetBotId = bot.id;
+      let resolvedBot = embedToken ? await getChatbotByEmbedTokenOrName(embedToken) : null;
+      if (!resolvedBot && explicitBotId) {
+        resolvedBot = (await db.query.chatbot.findFirst({ where: eq(chatbot.id, explicitBotId) })) || null;
       }
 
-      if (!targetBotId) {
+      let isAuthenticatedSession = false;
+      if (!resolvedBot) {
         const session = await getSessionFromRequest(request);
-        targetBotId = session?.session.activeChatbotId;
+        if (session?.session?.activeChatbotId) {
+          isAuthenticatedSession = true;
+          resolvedBot =
+            (await db.query.chatbot.findFirst({ where: eq(chatbot.id, session.session.activeChatbotId) })) || null;
+        }
       }
 
-      if (!targetBotId) {
+      if (!resolvedBot) {
         return new Response(JSON.stringify({ error: "Target chatbot not resolved" }), {
           status: 400,
           headers: corsHeaders,
         });
       }
 
-      const clientIp = request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "";
-      const country = request.headers.get("cf-ipcountry") || "GH";
-      const city = request.headers.get("cf-ipcity") || "Accra";
+      if (!isAuthenticatedSession && !isOriginAllowedForChatbot(resolvedBot.allowedDomains as string[], request)) {
+        return new Response(JSON.stringify({ error: "Origin domain not permitted" }), {
+          status: 403,
+          headers: corsHeaders,
+        });
+      }
 
       const [created] = await db
         .insert(lead)
         .values({
           id: uuidv4(),
-          chatbotId: targetBotId,
-          name,
-          contact,
-          message: message || null,
-          location: { ip: clientIp, country, city },
+          chatbotId: resolvedBot.id,
+          name: name.trim().slice(0, 200),
+          contact: contact.trim().slice(0, 250),
+          message: typeof message === "string" ? message.trim().slice(0, 4000) : null,
+          location: { ip: geo.ip, country: geo.country, city: geo.city },
         })
         .returning();
 

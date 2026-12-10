@@ -33,11 +33,13 @@ const connectionString = isNeon
       .replace(/\?$/, "")
   : rawConnectionString;
 
+const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+
 export const pool = new Pool({
   connectionString,
   ssl: isNeon ? { rejectUnauthorized: false } : undefined,
-  max: 15,
-  idleTimeoutMillis: 20000,
+  max: Number(process.env.DB_POOL_MAX) || (isServerless ? 5 : 15),
+  idleTimeoutMillis: isServerless ? 10000 : 20000,
   connectionTimeoutMillis: 10000,
   keepAlive: true,
   keepAliveInitialDelayMillis: 10000,

@@ -70,12 +70,14 @@ export function AppSidebar({ chatbotName = "My Chatbot", chatbotColor = "#800020
         <div className="p-3 pb-0">
           <Link
             to="/superadmin"
-            className="flex items-center gap-2.5 px-3 py-2 rounded-lg bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/25 hover:bg-amber-500/20 text-xs font-semibold transition-all group"
+            className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-gradient-to-r from-[#800020]/10 via-rose-500/10 to-transparent text-[#800020] dark:text-rose-300 border border-[#800020]/20 hover:border-[#800020]/40 hover:from-[#800020]/15 text-xs font-semibold transition-all group shadow-2xs"
           >
-            <Crown className="w-4 h-4 text-amber-500 shrink-0 group-hover:scale-110 transition-transform" />
+            <div className="w-7 h-7 rounded-lg bg-[#800020] text-white flex items-center justify-center shrink-0 shadow-xs group-hover:scale-105 transition-transform">
+              <Crown className="w-3.5 h-3.5" />
+            </div>
             <div className="flex-1 truncate">
-              <span className="block leading-tight font-bold">Platform Superadmin</span>
-              <span className="block text-[10px] text-amber-600/80 font-normal">NzoAI Backoffice & Control</span>
+              <span className="block leading-tight font-bold">Control Center</span>
+              <span className="block text-[10px] opacity-75 font-normal">Superadmin Backoffice</span>
             </div>
           </Link>
         </div>

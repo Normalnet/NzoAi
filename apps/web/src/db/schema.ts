@@ -275,6 +275,7 @@ export const knowledge = pgTable(
       documentName?: string;
       title?: string;
       url?: string;
+      question?: string;
       answer?: string;
     }>(),
     createdAt: timestamp("created_at").defaultNow().notNull(),
@@ -447,3 +448,27 @@ export const aiModel = pgTable("ai_model", {
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
+
+/* ==========================================================================
+   SECURITY & GOVERNANCE AUDIT LOG
+   ========================================================================== */
+
+export const auditLog = pgTable(
+  "audit_log",
+  {
+    id: text("id").primaryKey(),
+    actorUserId: text("actor_user_id"),
+    actorEmail: text("actor_email"),
+    action: text("action").notNull(), // e.g. 'superadmin.impersonate', 'superadmin.model.update'
+    targetType: text("target_type"), // 'user' | 'organization' | 'chatbot' | 'ai_model'
+    targetId: text("target_id"),
+    organizationId: text("organization_id"),
+    ipAddress: text("ip_address"),
+    metadata: jsonb("metadata").$type<Record<string, any>>(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("audit_log_actor_idx").on(table.actorUserId),
+    index("audit_log_org_idx").on(table.organizationId, table.createdAt),
+  ]
+);

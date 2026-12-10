@@ -3,7 +3,7 @@ import { eq, and } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 import { db } from "../../db";
 import { action } from "../../db/schema";
-import { requireAuthSession } from "../../middlewares/auth";
+import { requireAuthSession, requireOrgRole } from "../../middlewares/auth";
 
 export const ServerRoute = createServerFileRoute("/api/agent-actions").methods({
   GET: async ({ request }) => {
@@ -30,7 +30,7 @@ export const ServerRoute = createServerFileRoute("/api/agent-actions").methods({
 
   POST: async ({ request }) => {
     try {
-      const authSession = await requireAuthSession(request);
+      const { session: authSession } = await requireOrgRole(request, ["owner", "admin"]);
       const activeBotId = authSession.session.activeChatbotId;
 
       if (!activeBotId) {
@@ -70,18 +70,28 @@ export const ServerRoute = createServerFileRoute("/api/agent-actions").methods({
 
   PATCH: async ({ request }) => {
     try {
-      const authSession = await requireAuthSession(request);
+      const { session: authSession } = await requireOrgRole(request, ["owner", "admin"]);
       const activeBotId = authSession.session.activeChatbotId;
       const body = await request.json();
-      const { id, ...updates } = body;
+      const { id } = body;
 
       if (!id || !activeBotId) {
         return new Response(JSON.stringify({ error: "id is required" }), { status: 400 });
       }
 
+      const safeUpdates: Record<string, any> = {};
+      if (typeof body.name === "string") safeUpdates.name = body.name;
+      if (typeof body.description === "string") safeUpdates.description = body.description;
+      if (typeof body.toolName === "string") safeUpdates.toolName = body.toolName;
+      if (typeof body.isActive === "boolean") safeUpdates.isActive = body.isActive;
+      if (typeof body.showInQuickMenu === "boolean") safeUpdates.showInQuickMenu = body.showInQuickMenu;
+      if (body.actionProperties && typeof body.actionProperties === "object") {
+        safeUpdates.actionProperties = body.actionProperties;
+      }
+
       const [updated] = await db
         .update(action)
-        .set(updates)
+        .set(safeUpdates)
         .where(and(eq(action.id, id), eq(action.chatbotId, activeBotId)))
         .returning();
 
@@ -95,7 +105,7 @@ export const ServerRoute = createServerFileRoute("/api/agent-actions").methods({
 
   DELETE: async ({ request }) => {
     try {
-      const authSession = await requireAuthSession(request);
+      const { session: authSession } = await requireOrgRole(request, ["owner", "admin"]);
       const activeBotId = authSession.session.activeChatbotId;
       const url = new URL(request.url);
       const id = url.searchParams.get("id");

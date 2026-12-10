@@ -60,16 +60,26 @@ export async function requireAuthSession(request: Request): Promise<any> {
 
 /**
  * Checks whether a user possesses the global Superadmin privilege.
- * Can be granted via the database user.role column or via the SUPERADMIN_EMAILS environment variable.
+ * Granted via database `user.role === 'superadmin'` or explicit `SUPERADMIN_EMAILS` env var.
+ * Hardcoded dev emails are ONLY allowed when NODE_ENV === 'development' and SUPERADMIN_EMAILS is unset.
  */
-export function isSuperAdmin(userRecord: { id?: string; email?: string; role?: string }): boolean {
+export function isSuperAdmin(userRecord: {
+  id?: string;
+  email?: string;
+  role?: string;
+  emailVerified?: boolean;
+}): boolean {
   if (!userRecord || !userRecord.email) return false;
 
   // 1. Check user.role from DB
   if (userRecord.role === "superadmin") return true;
 
-  // 2. Check SUPERADMIN_EMAILS configured in environment
-  const superadminEmails = (process.env.SUPERADMIN_EMAILS || "founder@nzoai.com,admin@nzoai.com")
+  // 2. Check SUPERADMIN_EMAILS configured explicitly in environment
+  const rawEnvEmails =
+    process.env.SUPERADMIN_EMAILS ??
+    (process.env.NODE_ENV === "development" ? "founder@nzoai.com,admin@nzoai.com" : "");
+
+  const superadminEmails = rawEnvEmails
     .split(",")
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
@@ -89,7 +99,7 @@ export async function requireSuperAdmin(request: Request): Promise<any> {
 
   let isSuper = isSuperAdmin(session.user);
 
-  // If not yet verified, check DB user row
+  // If not yet verified on session payload, check authoritative DB user row
   if (!isSuper && session.user.id) {
     try {
       const dbUser = await db.query.user.findFirst({
@@ -100,13 +110,11 @@ export async function requireSuperAdmin(request: Request): Promise<any> {
           id: dbUser.id,
           email: dbUser.email,
           role: dbUser.role,
+          emailVerified: dbUser.emailVerified,
         });
       }
     } catch (err) {
-      // In dev fallback, allow if email matches default founder
-      if (session.user.email === "founder@nzoai.com") {
-        isSuper = true;
-      }
+      console.error("[auth] Failed to verify superadmin user from DB:", err);
     }
   }
 
@@ -144,35 +152,36 @@ export async function requireOrgRole(
     };
   }
 
+  let membership: any = null;
   try {
-    // Find membership in active organization
-    const membership = await db.query.member.findFirst({
+    membership = await db.query.member.findFirst({
       where: and(eq(member.userId, session.user.id), eq(member.organizationId, orgId)),
     });
-
-    if (membership) {
-      if (!allowedRoles.includes(membership.role as any)) {
-        throw new ChatSDKError(
-          "forbidden:insufficient_role",
-          `Forbidden: Your role (${membership.role}) does not have permission for this action. Required: ${allowedRoles.join(" or ")}`,
-          403
-        );
-      }
-      return { session, member: membership };
-    }
   } catch (err) {
-    // In dev fallback mode grant owner access
-    if (session.isDevFallback) {
+    if (session.isDevFallback && process.env.NODE_ENV === "development") {
       return {
         session,
         member: { role: "owner", userId: session.user.id, organizationId: orgId },
       };
     }
+    throw err;
   }
 
-  throw new ChatSDKError(
-    "forbidden:membership",
-    "Forbidden: You are not a member of this organization",
-    403
-  );
+  if (!membership) {
+    throw new ChatSDKError(
+      "forbidden:membership",
+      "Forbidden: You are not a member of this organization",
+      403
+    );
+  }
+
+  if (!allowedRoles.includes(membership.role as any)) {
+    throw new ChatSDKError(
+      "forbidden:insufficient_role",
+      `Forbidden: Your role (${membership.role}) does not have permission for this action. Required: ${allowedRoles.join(" or ")}`,
+      403
+    );
+  }
+
+  return { session, member: membership };
 }

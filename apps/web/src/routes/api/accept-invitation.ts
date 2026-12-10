@@ -78,6 +78,18 @@ export const ServerRoute = createServerFileRoute("/api/accept-invitation").metho
         return new Response(JSON.stringify({ error: "Invitation has expired" }), { status: 410 });
       }
 
+      // Verify the authenticated user's email matches the invited recipient email
+      const sessionEmail = String(authSession.user.email || "").trim().toLowerCase();
+      const invitedEmail = String(inv.email || "").trim().toLowerCase();
+      if (!sessionEmail || sessionEmail !== invitedEmail) {
+        return new Response(
+          JSON.stringify({
+            error: `This invitation was issued to ${inv.email}. Please sign in with that email address to accept it.`,
+          }),
+          { status: 403, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
       // Check if user is already a member
       const existingMember = await db.query.member.findFirst({
         where: and(eq(member.organizationId, inv.organizationId), eq(member.userId, userId)),

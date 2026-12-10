@@ -3,9 +3,10 @@ import { eq, and } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 import { db } from "../../db";
 import { chatbot, websiteSource, knowledge } from "../../db/schema";
-import { requireAuthSession } from "../../middlewares/auth";
+import { requireAuthSession, requireOrgRole } from "../../middlewares/auth";
 import { chunkDocument } from "../../lib/ai/document-chunking";
 import { generateBatchEmbeddings } from "../../lib/ai/embeddings";
+import { assertSafeExternalUrl, safeExternalFetch } from "../../lib/security/url-guard";
 
 export const ServerRoute = createServerFileRoute("/api/scrape").methods({
   GET: async ({ request }) => {
@@ -32,7 +33,7 @@ export const ServerRoute = createServerFileRoute("/api/scrape").methods({
 
   POST: async ({ request }) => {
     try {
-      const authSession = await requireAuthSession(request);
+      const { session: authSession } = await requireOrgRole(request, ["owner", "admin"]);
       const activeBotId = authSession.session.activeChatbotId;
 
       if (!activeBotId) {
@@ -40,12 +41,14 @@ export const ServerRoute = createServerFileRoute("/api/scrape").methods({
       }
 
       const { url } = await request.json();
-      if (!url) {
+      if (!url || typeof url !== "string") {
         return new Response(JSON.stringify({ error: "url is required" }), { status: 400 });
       }
 
+      const safeUrl = (await assertSafeExternalUrl(url)).toString();
+
       let markdown = "";
-      let metadata: any = { url, title: url };
+      let metadata: any = { url: safeUrl, title: safeUrl };
 
       // Use Firecrawl if configured
       if (process.env.FIRECRAWL_API_KEY) {
@@ -56,7 +59,7 @@ export const ServerRoute = createServerFileRoute("/api/scrape").methods({
               "Content-Type": "application/json",
               Authorization: `Bearer ${process.env.FIRECRAWL_API_KEY}`,
             },
-            body: JSON.stringify({ url, formats: ["markdown"] }),
+            body: JSON.stringify({ url: safeUrl, formats: ["markdown"] }),
           });
 
           if (fcRes.ok) {
@@ -69,10 +72,10 @@ export const ServerRoute = createServerFileRoute("/api/scrape").methods({
         }
       }
 
-      // Fallback simple fetch
+      // Fallback SSRF-safe fetch
       if (!markdown) {
         try {
-          const fetchRes = await fetch(url, { headers: { "User-Agent": "NzoAI-Bot/1.0" } });
+          const fetchRes = await safeExternalFetch(safeUrl, { headers: { "User-Agent": "NzoAI-Bot/1.0" } });
           const html = await fetchRes.text();
           markdown = html
             .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
@@ -90,7 +93,7 @@ export const ServerRoute = createServerFileRoute("/api/scrape").methods({
         .values({
           id: uuidv4(),
           chatbotId: activeBotId,
-          url,
+          url: safeUrl,
           markdown,
           metadata,
           type: "scrape",
@@ -136,7 +139,7 @@ export const ServerRoute = createServerFileRoute("/api/scrape").methods({
 
   DELETE: async ({ request }) => {
     try {
-      const authSession = await requireAuthSession(request);
+      const { session: authSession } = await requireOrgRole(request, ["owner", "admin"]);
       const activeBotId = authSession.session.activeChatbotId;
       const url = new URL(request.url);
       const id = url.searchParams.get("id");

@@ -8,6 +8,8 @@
     "dev:web": "pnpm --filter @nzoai/web dev",
     "dev:server": "pnpm --filter @nzoai/server dev",
     "build": "pnpm -r run build",
+    "build:vercel": "node vercel-build.mjs",
+    "test": "pnpm --filter @nzoai/web test",
     "check-types": "pnpm -r exec tsc --noEmit",
     "clean": "pnpm -r exec rm -rf node_modules dist .output"
   },

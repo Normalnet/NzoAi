@@ -1,6 +1,7 @@
 import { db } from "../../db";
 import { aiModel } from "../../db/schema";
 import { asc, eq } from "drizzle-orm";
+import { decryptSecret, MASKED_SECRET_SENTINEL } from "../security/crypto";
 
 export interface AIModelDefinition {
   id: string; // Underlying provider model id (e.g., "gpt-4o", "gemini-2.0-flash")
@@ -9,7 +10,8 @@ export interface AIModelDefinition {
   description: string;
   badge?: string; // "Recommended", "Ultra Fast", "Flagship"
   category?: string; // "fast" | "reasoning" | "balanced" | "pro"
-  apiKey?: string; // Optional per-model custom key
+  apiKey?: string; // Decrypted server-only per-model custom key (NEVER send to client)
+  hasCustomApiKey?: boolean;
   apiEndpoint?: string; // Optional custom endpoint
   temperature?: number;
   tierRequired?: string;
@@ -96,21 +98,25 @@ export async function fetchPlatformModelsFromDB(): Promise<AIModelDefinition[]> 
     });
 
     if (rows && rows.length > 0) {
-      cachedModels = rows.map((r) => ({
-        id: r.id,
-        displayName: r.displayName,
-        provider: (r.provider || "openai") as any,
-        description: r.description,
-        badge: r.badge || undefined,
-        category: r.category || "standard",
-        apiKey: r.apiKey || undefined,
-        apiEndpoint: r.apiEndpoint || undefined,
-        temperature: r.temperature || 70,
-        tierRequired: r.tierRequired || "all",
-        isActive: r.isActive,
-        isDefault: r.isDefault,
-        orderIndex: r.orderIndex,
-      }));
+      cachedModels = rows.map((r) => {
+        const decryptedKey = decryptSecret(r.apiKey);
+        return {
+          id: r.id,
+          displayName: r.displayName,
+          provider: (r.provider || "openai") as any,
+          description: r.description,
+          badge: r.badge || undefined,
+          category: r.category || "standard",
+          apiKey: decryptedKey,
+          hasCustomApiKey: Boolean(r.apiKey),
+          apiEndpoint: r.apiEndpoint || undefined,
+          temperature: r.temperature || 70,
+          tierRequired: r.tierRequired || "all",
+          isActive: r.isActive,
+          isDefault: r.isDefault,
+          orderIndex: r.orderIndex,
+        };
+      });
       return cachedModels;
     }
   } catch (err) {

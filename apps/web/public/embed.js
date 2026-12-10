@@ -156,13 +156,21 @@
 
     bubbleButton.addEventListener("click", toggleChat);
 
-    // Listen for postMessage from widget iframe
+    var expectedWidgetOrigin = "";
+    try {
+      expectedWidgetOrigin = new URL(config.baseUrl).origin;
+    } catch (err) {}
+
+    // Listen for postMessage strictly from the configured widget iframe origin
     window.addEventListener("message", function (e) {
       if (!e.data) return;
+      if (expectedWidgetOrigin && e.origin !== expectedWidgetOrigin) return;
       if (e.data.type === "nzoai-widget-toggle" || e.data.type === "nzoai:toggle") {
         toggleChat();
-      } else if (e.data.type === "nzoai:set-color" && e.data.color) {
-        bubbleButton.style.backgroundColor = e.data.color;
+      } else if (e.data.type === "nzoai:set-color" && typeof e.data.color === "string") {
+        if (/^#[0-9a-fA-F]{3,8}$/.test(e.data.color.trim())) {
+          bubbleButton.style.backgroundColor = e.data.color.trim();
+        }
       }
     });
 

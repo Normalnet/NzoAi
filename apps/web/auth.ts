@@ -9,6 +9,7 @@ import * as schema from "./src/db/schema";
 import { eq } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { v4 as uuidv4 } from "uuid";
+import { getMasterSecret } from "./src/lib/security/crypto";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,6 +18,11 @@ dotenv.config();
 dotenv.config({ path: path.resolve(__dirname, ".env") });
 dotenv.config({ path: path.resolve(__dirname, "../../.env.local") });
 dotenv.config({ path: path.resolve(__dirname, "../../.env") });
+
+const extraTrustedOrigins = (process.env.CORS_ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
 
 export const auth = betterAuth({
   database: drizzleAdapter(db, {
@@ -31,29 +37,41 @@ export const auth = betterAuth({
       invitation: schema.invitation,
     },
   }),
-  secret:
-    process.env.BETTER_AUTH_SECRET ||
-    "a_very_secret_key_minimum_32_characters_long_12345",
+  secret: getMasterSecret(),
   baseURL:
     process.env.BETTER_AUTH_URL ||
-    (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "http://localhost:3001"),
+    (process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : process.env.VERCEL_URL
+      ? `https://${process.env.VERCEL_URL}`
+      : "http://localhost:3001"),
   trustedOrigins: [
-    "http://localhost:3001",
-    "http://localhost:3000",
-    "http://localhost:*",
-    "http://127.0.0.1:3001",
-    "http://127.0.0.1:3000",
-    "http://127.0.0.1:*",
+    ...(process.env.NODE_ENV !== "production"
+      ? [
+          "http://localhost:3001",
+          "http://localhost:3000",
+          "http://localhost:*",
+          "http://127.0.0.1:3001",
+          "http://127.0.0.1:3000",
+          "http://127.0.0.1:*",
+        ]
+      : []),
     "https://nzoai.vercel.app",
-    "https://*.vercel.app",
     ...(process.env.BETTER_AUTH_URL ? [process.env.BETTER_AUTH_URL] : []),
+    ...(process.env.VITE_BETTER_AUTH_URL ? [process.env.VITE_BETTER_AUTH_URL] : []),
+    ...(process.env.VERCEL_URL ? [`https://${process.env.VERCEL_URL}`] : []),
+    ...(process.env.VERCEL_BRANCH_URL ? [`https://${process.env.VERCEL_BRANCH_URL}`] : []),
+    ...(process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? [`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`]
+      : []),
+    ...extraTrustedOrigins,
   ],
   advanced: {
     trustedProxyHeaders: true,
   },
   emailAndPassword: {
     enabled: true,
-    requireEmailVerification: false,
+    requireEmailVerification: process.env.REQUIRE_EMAIL_VERIFICATION === "true",
   },
   socialProviders: {
     google: {
@@ -65,9 +83,9 @@ export const auth = betterAuth({
   plugins: [
     organization({
       async onOrganizationCreated({ organization }: any) {
-        // Automatically create a default chatbot for the organization
+        // Automatically create a default chatbot for the organization with high-entropy embed token
         const defaultBotId = uuidv4();
-        const embedToken = `embed_${nanoid(4)}`;
+        const embedToken = `embed_${nanoid(21)}`;
 
         await db.insert(schema.chatbot).values({
           id: defaultBotId,

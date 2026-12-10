@@ -1,4 +1,4 @@
-import { S3Client, PutObjectCommand, GetObjectCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
+import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
 export const BUCKET_NAME = process.env.NEON_OBJECT_STORAGE_BUCKET || "assets";
@@ -18,6 +18,10 @@ export function getStorageClient(): S3Client | null {
   });
 }
 
+/**
+ * Uploads an object to S3-compatible storage and returns a permanent app-proxied URL
+ * (`/api/assets/<key>`) that never suffers from 24-hour presigned URL expiration.
+ */
 export async function uploadToStorage(key: string, body: Buffer | Uint8Array, contentType: string): Promise<string> {
   const client = getStorageClient();
   if (!client) {
@@ -31,5 +35,18 @@ export async function uploadToStorage(key: string, body: Buffer | Uint8Array, co
       ContentType: contentType,
     })
   );
-  return getSignedUrl(client, new GetObjectCommand({ Bucket: BUCKET_NAME, Key: key }), { expiresIn: 3600 * 24 });
+  return `/api/assets/${key}`;
+}
+
+/**
+ * Generates an on-demand short-lived signed GET URL for an existing object key.
+ */
+export async function getSignedStorageReadUrl(key: string, expiresInSeconds = 3600): Promise<string> {
+  const client = getStorageClient();
+  if (!client) {
+    throw new Error("Neon Object Storage is not configured");
+  }
+  return getSignedUrl(client, new GetObjectCommand({ Bucket: BUCKET_NAME, Key: key }), {
+    expiresIn: expiresInSeconds,
+  });
 }

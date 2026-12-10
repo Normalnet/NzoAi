@@ -12,7 +12,7 @@ dist/
 docs/
 test-harness/
 test-bubble.html
-nzoai-interactive-tutorial.html
+nzoai-*.html
 scratch/
 .neon
 .agents/

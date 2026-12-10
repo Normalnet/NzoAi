@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "http";
+import { getMaxBodyBytesForPath, resolveCorsHeaders } from "./lib/security/cors";
 
 export async function handleDevApiRequest(
   req: IncomingMessage,
@@ -10,19 +11,6 @@ export async function handleDevApiRequest(
   }
 
   const method = (req.method || "GET").toUpperCase();
-
-  // 0. Handle CORS preflight
-  if (method === "OPTIONS") {
-    const origin = (req.headers.origin as string) || "*";
-    res.statusCode = 204;
-    res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-requested-with");
-    res.setHeader("Access-Control-Allow-Credentials", "true");
-    res.end();
-    return true;
-  }
-
   const proto =
     (req.headers["x-forwarded-proto"] as string) ||
     (req.headers.referer?.startsWith("https") ? "https" : "http");
@@ -42,12 +30,62 @@ export async function handleDevApiRequest(
     urlObj.pathname = pathname;
   }
 
-  // Read request body for non-GET/HEAD methods
+  const originHeader = req.headers.origin as string | undefined;
+  const corsDecision = resolveCorsHeaders(pathname, originHeader, host);
+
+  //Baseline security headers on all API responses
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+
+  // 0. Handle CORS preflight
+  if (method === "OPTIONS") {
+    if (originHeader && !corsDecision.allowed) {
+      res.statusCode = 403;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ error: "Origin not permitted by CORS policy" }));
+      return true;
+    }
+    res.statusCode = 204;
+    for (const [k, v] of Object.entries(corsDecision.headers)) {
+      res.setHeader(k, v);
+    }
+    res.end();
+    return true;
+  }
+
+  // Block untrusted cross-origin browser requests to private admin/auth endpoints
+  if (originHeader && !corsDecision.allowed) {
+    res.statusCode = 403;
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("Vary", "Origin");
+    res.end(JSON.stringify({ error: "Cross-origin request denied" }));
+    return true;
+  }
+
+  // Read request body for non-GET/HEAD methods with strict byte cap
   let bodyBuffer: Buffer | undefined = undefined;
   if (!["GET", "HEAD"].includes(method)) {
+    const maxBytes = getMaxBodyBytesForPath(pathname);
+    const contentLength = Number(req.headers["content-length"] || 0);
+    if (contentLength > maxBytes) {
+      res.statusCode = 413;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ error: `Request payload exceeds maximum limit (${Math.round(maxBytes / (1024 * 1024))}MB)` }));
+      return true;
+    }
+
     const chunks: Buffer[] = [];
+    let totalBytes = 0;
     for await (const chunk of req) {
-      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        res.statusCode = 413;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ error: `Request payload exceeds maximum limit (${Math.round(maxBytes / (1024 * 1024))}MB)` }));
+        return true;
+      }
+      chunks.push(buf);
     }
     bodyBuffer = Buffer.concat(chunks);
   }
@@ -91,6 +129,7 @@ export async function handleDevApiRequest(
         "/api/superadmin/user/delete": () => import("./routes/api/superadmin/user/delete"),
         "/api/superadmin/user/reset-password": () => import("./routes/api/superadmin/user/reset-password"),
         "/api/superadmin/user/impersonate": () => import("./routes/api/superadmin/user/impersonate"),
+        "/api/superadmin/user/stop-impersonating": () => import("./routes/api/superadmin/user/stop-impersonating"),
         "/api/superadmin/chatbot/delete": () => import("./routes/api/superadmin/chatbot/delete"),
         "/api/superadmin/models": () => import("./routes/api/superadmin/models"),
         "/api/models": () => import("./routes/api/models"),
@@ -108,6 +147,8 @@ export async function handleDevApiRequest(
         "/api/chat": () => import("./routes/api/chat"),
         "/api/chat/history": () => import("./routes/api/chat/history"),
         "/api/chat/assign-agent": () => import("./routes/api/chat/assign-agent"),
+        "/api/chat/realtime-token": () => import("./routes/api/chat/realtime-token"),
+        "/api/chat/live": () => import("./routes/api/chat/live"),
         "/api/update-chat-status": () => import("./routes/api/update-chat-status"),
         "/api/vote": () => import("./routes/api/vote"),
         "/api/vote-count": () => import("./routes/api/vote-count"),
@@ -160,6 +201,13 @@ export async function handleDevApiRequest(
         if (handler) {
           response = await handler({ request: webRequest, params: { identifier } });
         }
+      } else if (pathname.startsWith("/api/assets/")) {
+        const key = pathname.replace("/api/assets/", "");
+        const mod = await import("./routes/api/assets/$key");
+        const handler = mod.ServerRoute?.handlers?.[method];
+        if (handler) {
+          response = await handler({ request: webRequest, params: { key } });
+        }
       }
     }
 
@@ -188,9 +236,10 @@ export async function handleDevApiRequest(
       }
     });
 
-    if (req.headers.origin && !res.getHeader("access-control-allow-origin")) {
-      res.setHeader("Access-Control-Allow-Origin", req.headers.origin as string);
-      res.setHeader("Access-Control-Allow-Credentials", "true");
+    if (originHeader && corsDecision.allowed && !res.getHeader("access-control-allow-origin")) {
+      for (const [k, v] of Object.entries(corsDecision.headers)) {
+        res.setHeader(k, v);
+      }
     }
 
     if (response.body) {
